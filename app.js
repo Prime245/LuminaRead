@@ -1,10 +1,18 @@
-﻿let currentMode = 'story';
-let activeChapterIdx = 0;
-let activeStageTab = 'lesson';
+﻿/* ==========================================================================
+   LUMINAREAD AI — FAST CORE APPLICATION ENGINE (v2.0)
+   Free-Tier Optimized ($0 Default), IndexedDB Cache, Prefetch & Rich Features
+   ========================================================================== */
+
+window.currentMode = "story";
+window.activeChapterIdx = 0;
+window.visualSeed = 101;
+
+let activeStageTab = "lesson";
+let storyDrawerOpen = false;
+let fontSizeIdx = Number(localStorage.getItem("luminaread_font_idx") || "1"); // 0=compact, 1=normal, 2=large
 let lastSearchCandidates = [];
 let forceTopCount = null;
 let lastCertaintyScore = 92;
-let visualSeed = 101;
 
 let isSpeaking = false;
 let speechRate = 1.0;
@@ -16,18 +24,163 @@ let ambientGain = null;
 
 let pomoSeconds = 25 * 60;
 let pomoInterval = null;
-const masteredDefs = new Set();
-const completedChapters = new Set();
 
-let aiConfig = JSON.parse(localStorage.getItem("luminaread_ai_config") || "null") || {
+// Persistent Mastery, Completion & Quiz State
+const PROGRESS_STORAGE_KEY = "luminaread_progress_v2";
+const COVER_CACHE_KEY = "luminaread_cover_cache_v1";
+const USAGE_STATS_KEY = "luminaread_usage_stats_v1";
+const SHELF_KEY = "luminaread_user_bookshelf_v1";
+const ACTIVE_BOOK_KEY = "luminaread_active_book_title_v1";
+
+const savedProgress = loadJsonStorage(PROGRESS_STORAGE_KEY, {
+  masteredDefs: [],
+  completedChapters: [],
+  quizAnswers: {}
+});
+const masteredDefs = new Set(savedProgress.masteredDefs || []);
+const completedChapters = new Set(savedProgress.completedChapters || []);
+const quizAnswersState = savedProgress.quizAnswers || {};
+const dirtyTabs = new Set(["summary", "quiz", "notes"]);
+
+let usageStats = loadJsonStorage(USAGE_STATS_KEY, {
+  totalCalls: 0,
+  promptTokens: 0,
+  outputTokens: 0,
+  estimatedPaidUsd: 0,
+  lastLatencyMs: 0
+});
+
+let aiConfig = loadJsonStorage("luminaread_ai_config", null) || {
   provider: "gemini",
   ollamaUrl: "http://localhost:11434",
   ollamaModel: "llama3.2",
   apiKey: "",
-  openaiModel: "gpt-4o-mini"
+  openaiModel: "gpt-4o-mini",
+  prefetchNext: true,
+  enforceBudgetCap: true,
+  budgetCapUsd: 3.0
 };
-if (aiConfig.provider === "ollama" && !aiConfig.apiKey) aiConfig.provider = "gemini";
+if (aiConfig.provider === "ollama" && !localStorage.getItem("luminaread_ai_config")) {
+  aiConfig.provider = "gemini";
+}
+if (typeof aiConfig.prefetchNext !== "boolean") aiConfig.prefetchNext = true;
+if (typeof aiConfig.enforceBudgetCap !== "boolean") aiConfig.enforceBudgetCap = true;
 
+const inFlightRequests = new Map();
+let prefetchTimer = null;
+
+function loadJsonStorage(key, fallback) {
+  try {
+    const raw = localStorage.getItem(key);
+    return raw ? JSON.parse(raw) : fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+function persistProgressState() {
+  try {
+    localStorage.setItem(PROGRESS_STORAGE_KEY, JSON.stringify({
+      masteredDefs: Array.from(masteredDefs),
+      completedChapters: Array.from(completedChapters),
+      quizAnswers: quizAnswersState
+    }));
+  } catch (e) {
+    console.warn("Could not persist progress state", e);
+  }
+}
+
+function escapeHtml(str) {
+  return String(str || "")
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
+window.escapeHtml = escapeHtml;
+
+function showToast(msg) {
+  const el = document.getElementById("toast");
+  if (!el) return;
+  el.textContent = msg;
+  el.classList.remove("hidden");
+  clearTimeout(window._toastTimer);
+  window._toastTimer = setTimeout(() => el.classList.add("hidden"), 2800);
+}
+window.showToast = showToast;
+
+/* ==========================================================================
+   INDEXEDDB HYBRID BOOK STORAGE (Eliminates 5MB localStorage bottleneck)
+   ========================================================================== */
+const LuminaDB = {
+  dbPromise: null,
+  open() {
+    if (this.dbPromise) return this.dbPromise;
+    if (!("indexedDB" in window)) return Promise.resolve(null);
+    this.dbPromise = new Promise((resolve) => {
+      const req = indexedDB.open("luminaread_books_v2", 1);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains("books")) {
+          db.createObjectStore("books", { keyPath: "slug" });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    });
+    return this.dbPromise;
+  },
+  async putBook(book) {
+    const db = await this.open();
+    if (!db || !book?.title) return;
+    const slug = normalizeStr(book.title);
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("books", "readwrite");
+        tx.objectStore("books").put({ slug, updatedAt: Date.now(), book });
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  },
+  async getBook(title) {
+    const db = await this.open();
+    if (!db || !title) return null;
+    const slug = normalizeStr(title);
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("books", "readonly");
+        const req = tx.objectStore("books").get(slug);
+        req.onsuccess = () => resolve(req.result?.book || null);
+        req.onerror = () => resolve(null);
+      } catch {
+        resolve(null);
+      }
+    });
+  },
+  async deleteBook(title) {
+    const db = await this.open();
+    if (!db || !title) return;
+    const slug = normalizeStr(title);
+    return new Promise((resolve) => {
+      try {
+        const tx = db.transaction("books", "readwrite");
+        tx.objectStore("books").delete(slug);
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      } catch {
+        resolve(false);
+      }
+    });
+  }
+};
+
+/* ==========================================================================
+   CURATED STARTER BOOK LIBRARY
+   ========================================================================== */
 const BOOK_LIBRARY = {
   "atomic-habits": {
     title: "Atomic Habits",
@@ -35,7 +188,7 @@ const BOOK_LIBRARY = {
     year: "2018",
     category: "Behavioral Psychology & Systems",
     coverEmoji: "⚛️",
-    coverUrl: "https://covers.openlibrary.org/b/id/10521270-M.jpg",
+    coverUrl: "https://covers.openlibrary.org/b/id/10521270-L.jpg",
     summaryIntro: "Imagine two pilots taking off from Los Angeles bound for New York. Before takeoff, one pilot adjusts the heading by just 3.5 degrees south. At first, nobody notices. Yet across the continent, that tiny shift lands the plane in Washington D.C. instead of New York. Atomic Habits is the story of how invisible daily adjustments reshape human destiny.",
     storyActs: [
       { act: "Act I: The Invisible Compass", title: "Why Tiny Changes Outperform Grand Ambitions", story: "Our hero begins trapped in the Valley of Disappointment, working hard for weeks with zero visible reward. Then they discover the secret of the melting ice cube: ice sits at 29, 30, and 31 degrees with no change, until a single degree shift to 32 unleashes a torrent." },
@@ -48,8 +201,18 @@ const BOOK_LIBRARY = {
         number: 1,
         title: "The Surprising Power of Tiny 1% Shifts",
         aiEnhanced: true,
-        storyVisualCaption: "Story Scene: British Cycling's workshop and the 1% compass adjustment across a starry ocean.",
-        studyVisualCaption: "Study Schematic: Exponential Compounding Curve versus the Valley of Disappointment.",
+        visualScene: {
+          theme: "alchemical_garden",
+          symbol: "tree",
+          headline: "1% Marginal Gains & The Latent Threshold",
+          nodes: [
+            { label: "1% Marginal Gains", role: "01 • INPUT", detail: "Improving every micro-component by 1% daily compounds to 37.78x over a year." },
+            { label: "Latent Plateau", role: "02 • MECHANISM", detail: "Stored effort accumulates invisibly below the surface like bamboo roots before erupting." },
+            { label: "Systemic Mastery", role: "03 • OUTCOME", detail: "Continuous daily systems reliably outperform static goal obsession." }
+          ]
+        },
+        storyVisualCaption: "Studio Scene: Root-to-crown compounding growth across the Plateau of Latent Potential.",
+        studyVisualCaption: "Systems Blueprint: Marginal Gains → Latent Threshold → Exponential Output Loop.",
         storyNarrative: [
           "In 2003, British Cycling had endured nearly a century of mediocrity, winning just a single gold medal in a hundred years and being turned away by bike manufacturers who feared their brand would suffer.",
           "Then arrived Dave Brailsford with a quiet philosophy called the aggregation of marginal gains: break everything about riding a bicycle down and improve each tiny piece by just one percent.",
@@ -59,94 +222,116 @@ const BOOK_LIBRARY = {
         ],
         studyNarrative: [
           "Core Principle: Behavioral outcomes follow a non-linear compounding trajectory governed by Vf = V0(1 + r)^t.",
-          "A 1% daily improvement (1.01^365 = 37.78) yields a 37x capability gain over one year, whereas a 1% daily decline degrades performance to near zero.",
-          "The Plateau of Latent Potential describes the phase lag between behavioral effort and observable output, often misdiagnosed as failure during the Valley of Disappointment.",
-          "Systems vs. Goals: Goals define desired directional endpoints, whereas Systems define the continuous feedback loops and processes that generate those endpoints reliably."
+          "A 1% daily improvement (1.01^365 = 37.78) yields a 37.8x capability gain over one year, whereas a 1% daily decline degrades performance to 0.03.",
+          "The Plateau of Latent Potential describes the phase lag between behavioral input and observable output, frequently misdiagnosed as failure inside the Valley of Disappointment.",
+          "Systems vs. Goals: Goals specify static endpoints, whereas Systems engineer the continuous feedback loops that produce sustainable results."
         ],
-        storyMoral: "Think of an ice cube on a table at 26 degrees, then 28, then 31. Nothing seems to happen, yet no energy was wasted. At 32 degrees, a single degree unleashes the thaw.",
-        studyTakeaway: "Optimize for system throughput rather than static goals. Delayed gratification requires surviving the non-linear lag phase.",
-        storyCharacters: ["Dave Brailsford (The Systems Architect)", "British Cycling Team (The Underdogs)", "The Melting Ice Cube (Metaphor for Thresholds)"],
-        storyNextBridge: "Once you see how tiny 1% shifts compound, Chapter 2 reveals why changing your identity is the fastest way to lock those shifts in forever.",
-        chapterSummary: "Small 1% daily improvements compound exponentially over time, but early results lag behind expectations inside the Valley of Disappointment. Lasting success comes from building reliable daily systems rather than obsessing over one-time goals.",
+        storyMoral: "An ice cube sits at 28, 30, and 31 degrees without melting—yet no heat was wasted. At 32 degrees, one tiny shift unleashes the thaw.",
+        studyTakeaway: "Optimize daily system throughput rather than static goals; surviving the non-linear lag phase unlocks exponential compounding.",
+        storyCharacters: ["Dave Brailsford (The Systems Architect)", "British Cycling Team (The Underdogs)", "The 32°F Ice Cube (Threshold Metaphor)"],
+        storyNextBridge: "Once you see how tiny 1% shifts compound, Chapter 2 reveals why reshaping your identity is the fastest way to make habits stick permanently.",
+        chapterSummary: "Small 1% daily improvements compound exponentially over time, though early progress hides inside the Valley of Disappointment. Lasting mastery comes from engineering daily systems rather than fixating on goals.",
         pointsToRemember: [
-          "1% better every day for a year makes you 37.78x better; 1% worse drops you to 0.03.",
-          "Breakthrough moments are the delayed result of many previous actions reaching a critical threshold.",
-          "Winners and losers often share the exact same goals—systems are what separate them.",
-          "Survive the Valley of Disappointment by trusting your daily process."
+          "1% better every day for 365 days compounds to 37.78x; 1% worse erodes capability to 0.03.",
+          "Breakthroughs are delayed harvests of many prior actions crossing a critical threshold.",
+          "Winners and losers share identical goals—daily systems are the true differentiator.",
+          "Persist through the Valley of Disappointment by trusting process feedback loops."
         ],
         topicsCovered: ["Marginal Gains", "Compound Curves", "Plateau of Latent Potential", "Systems vs. Goals"],
         definitions: [
-          { term: "Aggregation of Marginal Gains", cat: "Core Principle", def: "Isolating every micro-component of a complex process and improving each by 1% to achieve exponential cumulative advantage.", ex: "Optimizing sleep pillows, tire grip, and nutrition simultaneously." },
-          { term: "Plateau of Latent Potential", cat: "System Dynamics", def: "The threshold phase where accumulated effort stores energy invisibly before producing an abrupt, visible breakthrough.", ex: "Bamboo growing underground roots for 5 years before shooting 90 feet in 6 weeks." },
-          { term: "Valley of Disappointment", cat: "Cognitive Bias", def: "The gap between linear human expectations and exponential reality during the early stages of a habit.", ex: "Quitting gym workouts in week 3 because visible changes lag behind neural adaptation." }
+          { term: "Aggregation of Marginal Gains", cat: "Core Principle", def: "Isolating every micro-component of a process and improving each by 1% for cumulative exponential advantage.", ex: "Optimizing sleep pillows, tire grip, and handwashing simultaneously." },
+          { term: "Plateau of Latent Potential", cat: "System Dynamics", def: "The threshold phase where accumulated effort stores energy invisibly before triggering a visible breakthrough.", ex: "Bamboo growing underground roots for 5 years before shooting 90 feet in 6 weeks." },
+          { term: "Valley of Disappointment", cat: "Cognitive Bias", def: "The discouraging early gap between linear human expectations and exponential compounding reality.", ex: "Quitting workouts in week 3 because visible physique changes lag neural adaptation." }
         ],
         graphData: {
+          chart1Title: "Compound Habit Trajectory vs. Linear Expectation",
+          chart2Title: "Behavioral Leverage Pillars",
           lineLabels: ["M1", "M2", "M4", "M6", "M9", "M12"],
-          primarySeries: [2, 5, 11, 24, 55, 98],
-          secondarySeries: [15, 30, 45, 60, 75, 90],
-          primaryLabel: "Compound Output", secondaryLabel: "Linear Expectation",
-          barLabels: ["System Design", "Consistency", "Environment", "Willpower"],
-          barValues: [94, 91, 86, 32]
+          primarySeries: [4, 9, 18, 34, 64, 98],
+          secondarySeries: [16, 32, 48, 64, 80, 92],
+          primaryLabel: "1% Compound Output",
+          secondaryLabel: "Linear Expectation",
+          barLabels: ["System Design", "Daily Consistency", "Environment", "Raw Willpower"],
+          barValues: [95, 92, 87, 31],
+          radarValues: [90, 96, 86, 94, 93]
         },
         quiz: [
-          { q: "Why do people most commonly abandon productive habits during the first few weeks?", options: ["They expect progress to be linear and get discouraged in the Valley of Disappointment", "1% improvements mathematically cancel each other out", "Goals are more important than daily systems"], answer: 0, explanation: "Because compounding starts flat, people expect linear results and quit before crossing the Plateau of Latent Potential." },
-          { q: "What is the key difference between Goals and Systems?", options: ["Goals are for results you want; Systems are the processes that lead to those results", "Goals are permanent; Systems are temporary", "There is no practical difference"], answer: 0, explanation: "Fixing your inputs (systems) automatically fixes your outputs (goals)." },
-          { q: "Mathematically, what does a 1% daily improvement over 365 days equal?", options: ["3.65x", "37.78x", "10.0x"], answer: 1, explanation: "1.01 raised to the 365th power equals 37.78." }
+          { q: "Why do most people abandon productive habits during the first few weeks?", options: ["They expect linear progress and lose motivation in the Valley of Disappointment", "1% improvements mathematically cancel out over time", "Goals matter more than daily processes"], answer: 0, explanation: "Compounding starts flat before curving steeply upward, creating an early gap below linear expectations." },
+          { q: "What distinguishes Systems from Goals according to James Clear?", options: ["Goals are about outcomes you want; Systems are the daily processes that generate those outcomes", "Goals are permanent while Systems are one-time events", "Systems require no feedback"], answer: 0, explanation: "Fixing the daily system automatically resolves the downstream outcome." },
+          { q: "Mathematically, what does improving by 1% every day for 365 days yield?", options: ["3.65x", "37.78x", "12.0x"], answer: 1, explanation: "1.01 raised to the 365th power equals 37.78." }
+        ]
+      },
+      {
+        number: 2,
+        title: "How Your Habits Shape Your Identity (and Vice Versa)",
+        aiEnhanced: true,
+        visualScene: {
+          theme: "compass_voyage",
+          symbol: "compass",
+          headline: "Identity-Driven Habits: Casting Daily Votes",
+          nodes: [
+            { label: "Core Identity", role: "01 • INPUT", detail: "Who you believe you are ('I am a writer') anchors long-term behavior." },
+            { label: "Daily Habit Votes", role: "02 • MECHANISM", detail: "Each small action is a vote providing evidence for your new identity." },
+            { label: "Intrinsic Pride", role: "03 • OUTCOME", detail: "When behavior aligns with self-image, willpower friction disappears." }
+          ]
+        },
+        storyVisualCaption: "Studio Scene: The three concentric rings of change—Outcome, Process, and Core Identity.",
+        studyVisualCaption: "Systems Blueprint: Belief Anchor → Behavioral Vote → Identity Reinforcement Loop.",
+        storyNarrative: [
+          "Two people are offered a cigarette at a party; the first tenses up and says, 'No thanks, I am trying to quit,' still seeing themselves as a smoker fighting temptation.",
+          "The second smiles calmly and says, 'No thanks, I am not a smoker'—a tiny shift in words that signals a complete transformation in identity.",
+          "True behavior change is like an onion with three layers: outcomes on the outside, processes in the middle, and your deepest self-image glowing at the core.",
+          "Every action you take today acts like a ballot dropped into a glass jar: one page written does not make a novelist, yet three hundred daily ballots prove beyond doubt who you have become."
+        ],
+        studyNarrative: [
+          "Three Layers of Behavior Change: (1) Outcome-based focuses on external results, (2) Process-based modifies routines, and (3) Identity-based updates core self-beliefs.",
+          "Cognitive dissonance sabotages habits that conflict with existing self-identity; sustainable change requires aligning daily actions with desired identity.",
+          "Bidirectional Feedback Loop: Habits embody identity, while repeated micro-behaviors generate empirical evidence ('votes') that recalibrate self-concept."
+        ],
+        storyMoral: "Every tiny habit is a vote cast in favor of the person you wish to become—you don't need a unanimous election, just a majority.",
+        studyTakeaway: "Anchor habits in identity ('Who do I become?') rather than outcomes ('What do I get?') to eliminate cognitive dissonance.",
+        storyCharacters: ["The Identity Architect (Inner Self)", "The Three Concentric Rings (Outcome, Process, Identity)", "The Ballot Jar (Daily Evidence)"],
+        storyNextBridge: "With identity anchored at the center, the next lessons unveil the Four Laws of Behavior Change—turning cues, cravings, responses, and rewards into an effortless engine.",
+        chapterSummary: "Lasting habit change starts from the inside out—shifting focus from what you want to achieve (outcomes) to who you wish to become (identity). Every small action serves as evidence that reinforces your self-image.",
+        pointsToRemember: [
+          "Change operates across 3 layers: Outcomes (what you get), Processes (what you do), and Identity (what you believe).",
+          "Behaviors incongruent with your identity never last over the long run.",
+          "Two-step identity shift: (1) Decide the type of person you want to be, (2) Prove it to yourself with small wins."
+        ],
+        topicsCovered: ["Identity-Based Habits", "Three Layers of Change", "Behavioral Votes", "Self-Image Alignment"],
+        definitions: [
+          { term: "Identity-Based Habits", cat: "Behavioral Architecture", def: "Building habits by starting with who you wish to become rather than the external outcome you want.", ex: "Saying 'I am a runner' instead of 'I need to run a 10K'." },
+          { term: "Behavioral Voting", cat: "Reinforcement", def: "Treating each micro-action as empirical evidence that strengthens a chosen self-concept.", ex: "Studying 15 minutes daily casts a vote that you are a disciplined scholar." },
+          { term: "Identity Friction", cat: "Cognitive Dissonance", def: "Internal resistance experienced when new routines contradict old self-labels.", ex: "Sabotaging study plans because you still label yourself 'bad at math'." }
+        ],
+        graphData: {
+          chart1Title: "12-Month Habit Adherence: Identity vs. Outcome Focus",
+          chart2Title: "Retention Drivers Across Behavior Layers",
+          lineLabels: ["W2", "M1", "M3", "M6", "M9", "M12"],
+          primarySeries: [88, 86, 84, 87, 91, 94],
+          secondarySeries: [85, 64, 38, 24, 18, 14],
+          primaryLabel: "Identity-Anchored",
+          secondaryLabel: "Outcome-Only",
+          barLabels: ["Identity Alignment", "Small Win Evidence", "Process Clarity", "External Pressure"],
+          barValues: [96, 91, 84, 29],
+          radarValues: [93, 94, 84, 96, 92]
+        },
+        quiz: [
+          { q: "Which layer sit at the deepest core of durable behavior change?", options: ["Identity (what you believe about yourself)", "Outcomes (the targets you set)", "External accountability"], answer: 0, explanation: "Identity drives processes, which in turn generate outcomes." },
+          { q: "How is a new identity realistically built?", options: ["By casting small daily behavioral votes that provide evidence to yourself", "By repeating affirmations without taking action", "By waiting for dramatic life events"], answer: 0, explanation: "Self-belief follows concrete, repeated micro-evidence." }
         ]
       }
     ]
   }
 };
 
-let activeBook = BOOK_LIBRARY["atomic-habits"];
+window.activeBook = BOOK_LIBRARY["atomic-habits"];
 
 /* ==========================================================================
-   1. REAL AI ENGINE (OLLAMA + GEMINI + OPENAI + GROQ)
+   1. FAST AI ENGINE (COMPACT SCHEMA -> 3-4x FASTER FLASH-LITE)
    ========================================================================== */
-function openAiModal() {
-  document.getElementById("aiProviderSelect").value = aiConfig.provider;
-  document.getElementById("ollamaUrlInput").value = aiConfig.ollamaUrl;
-  document.getElementById("ollamaModelInput").value = aiConfig.ollamaModel;
-  document.getElementById("apiKeyInput").value = aiConfig.apiKey || "";
-  document.getElementById("openaiModelInput").value = aiConfig.openaiModel || "gpt-4o-mini";
-  toggleAiProviderFields();
-  document.getElementById("aiModal").classList.remove("hidden");
-  if (aiConfig.provider === "ollama") detectOllamaModels();
-}
-function closeAiModal() { document.getElementById("aiModal").classList.add("hidden"); }
-function toggleAiProviderFields() {
-  const p = document.getElementById("aiProviderSelect").value;
-  document.getElementById("ollamaFields").classList.toggle("hidden", p !== "ollama");
-  document.getElementById("cloudApiFields").classList.toggle("hidden", p === "ollama");
-}
 
-function chapterNeedsAI(ch) {
-  return !ch.aiEnhanced || !ch.storySvg || !ch.studySvg;
-}
-
-async function fetchJsonWithTimeout(url, options, timeoutMs = 65000) {
-  const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
-  try {
-    const response = await fetch(url, { ...options, signal: controller.signal });
-    let data;
-    try {
-      data = await response.json();
-    } catch (error) {
-      if (controller.signal.aborted) throw error;
-      throw new Error(`Gemini returned invalid JSON (HTTP ${response.status}): ${error.message}`);
-    }
-    return { response, data };
-  } catch (error) {
-    if (controller.signal.aborted) {
-      throw new Error(`Gemini request timed out after ${Math.round(timeoutMs / 1000)} seconds.`);
-    }
-    throw error;
-  } finally {
-    clearTimeout(timeoutId);
-  }
-}
-
+// Compact schema: semantic visualScene + real quantitative graphData (no bloated raw SVG XML!)
 const CHAPTER_RESPONSE_SCHEMA = {
   type: "object",
   properties: {
@@ -160,8 +345,47 @@ const CHAPTER_RESPONSE_SCHEMA = {
     chapterSummary: { type: "string" },
     pointsToRemember: { type: "array", items: { type: "string" } },
     topicsCovered: { type: "array", items: { type: "string" } },
-    storySvg: { type: "string" },
-    studySvg: { type: "string" },
+    visualScene: {
+      type: "object",
+      properties: {
+        theme: { type: "string" },
+        symbol: { type: "string" },
+        headline: { type: "string" },
+        nodes: {
+          type: "array",
+          items: {
+            type: "object",
+            properties: {
+              label: { type: "string" },
+              role: { type: "string" },
+              detail: { type: "string" }
+            },
+            required: ["label", "role", "detail"]
+          }
+        }
+      },
+      required: ["theme", "symbol", "headline", "nodes"]
+    },
+    graphData: {
+      type: "object",
+      properties: {
+        chart1Title: { type: "string" },
+        chart2Title: { type: "string" },
+        lineLabels: { type: "array", items: { type: "string" } },
+        primarySeries: { type: "array", items: { type: "integer" } },
+        secondarySeries: { type: "array", items: { type: "integer" } },
+        primaryLabel: { type: "string" },
+        secondaryLabel: { type: "string" },
+        barLabels: { type: "array", items: { type: "string" } },
+        barValues: { type: "array", items: { type: "integer" } },
+        radarValues: { type: "array", items: { type: "integer" } }
+      },
+      required: [
+        "chart1Title", "chart2Title", "lineLabels", "primarySeries",
+        "secondarySeries", "primaryLabel", "secondaryLabel",
+        "barLabels", "barValues", "radarValues"
+      ]
+    },
     definitions: {
       type: "array",
       items: {
@@ -192,9 +416,39 @@ const CHAPTER_RESPONSE_SCHEMA = {
   required: [
     "cleanTitle", "storyNarrative", "studyNarrative", "storyMoral", "studyTakeaway",
     "storyCharacters", "storyNextBridge", "chapterSummary", "pointsToRemember",
-    "topicsCovered", "storySvg", "studySvg", "definitions", "quiz"
+    "topicsCovered", "visualScene", "graphData", "definitions", "quiz"
   ]
 };
+
+function chapterNeedsAI(ch) {
+  return Boolean(ch && !ch.aiEnhanced);
+}
+
+function openAiModal() {
+  document.getElementById("aiProviderSelect").value = aiConfig.provider;
+  document.getElementById("ollamaUrlInput").value = aiConfig.ollamaUrl;
+  document.getElementById("ollamaModelInput").value = aiConfig.ollamaModel;
+  document.getElementById("apiKeyInput").value = aiConfig.apiKey || "";
+  document.getElementById("openaiModelInput").value = aiConfig.openaiModel || "gpt-4o-mini";
+  document.getElementById("prefetchToggleInput").checked = aiConfig.prefetchNext !== false;
+  document.getElementById("budgetCapToggleInput").checked = aiConfig.enforceBudgetCap !== false;
+  updateUsageTrackerUi();
+  toggleAiProviderFields();
+  document.getElementById("aiModal").classList.remove("hidden");
+  if (aiConfig.provider === "ollama") detectOllamaModels();
+}
+
+function closeAiModal() {
+  document.getElementById("aiModal").classList.add("hidden");
+}
+
+function toggleAiProviderFields() {
+  const p = document.getElementById("aiProviderSelect").value;
+  document.getElementById("ollamaFields").classList.toggle("hidden", p !== "ollama");
+  document.getElementById("cloudApiFields").classList.toggle("hidden", p === "ollama");
+  const oaGroup = document.getElementById("openaiModelGroup");
+  if (oaGroup) oaGroup.classList.toggle("hidden", p !== "openai");
+}
 
 async function detectOllamaModels() {
   const url = (document.getElementById("ollamaUrlInput").value || "http://localhost:11434").replace(/\/$/, "");
@@ -207,9 +461,15 @@ async function detectOllamaModels() {
     const models = (data.models || []).map(m => m.name);
     if (models.length) {
       statusEl.textContent = `✅ Connected! Models: ${models.slice(0, 4).join(", ")}`;
-      if (!models.includes(document.getElementById("ollamaModelInput").value)) document.getElementById("ollamaModelInput").value = models[0];
-    } else statusEl.textContent = "⚠️ Ollama running, no models pulled yet.";
-  } catch { statusEl.textContent = "⚠️ Ollama not detected at localhost:11434"; }
+      if (!models.includes(document.getElementById("ollamaModelInput").value)) {
+        document.getElementById("ollamaModelInput").value = models[0];
+      }
+    } else {
+      statusEl.textContent = "⚠️ Ollama running, no models pulled yet.";
+    }
+  } catch {
+    statusEl.textContent = "⚠️ Ollama not detected at localhost:11434";
+  }
 }
 
 function saveAiSettings() {
@@ -218,199 +478,453 @@ function saveAiSettings() {
     ollamaUrl: document.getElementById("ollamaUrlInput").value.trim().replace(/\/$/, "") || "http://localhost:11434",
     ollamaModel: document.getElementById("ollamaModelInput").value.trim() || "llama3.2",
     apiKey: document.getElementById("apiKeyInput").value.trim(),
-    openaiModel: document.getElementById("openaiModelInput").value.trim() || "gpt-4o-mini"
+    openaiModel: document.getElementById("openaiModelInput").value.trim() || "gpt-4o-mini",
+    prefetchNext: document.getElementById("prefetchToggleInput").checked,
+    enforceBudgetCap: document.getElementById("budgetCapToggleInput").checked,
+    budgetCapUsd: 3.0
   };
   localStorage.setItem("luminaread_ai_config", JSON.stringify(aiConfig));
+  updateUsageTrackerUi();
   closeAiModal();
-  showToast(`🤖 AI Engine set to ${aiConfig.provider.toUpperCase()}`);
-  const ch = activeBook.chapters[activeChapterIdx];
+  showToast(`🤖 AI Engine configured: ${aiConfig.provider.toUpperCase()}`);
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
   if (ch) generateChapterWithAI(ch, true);
 }
 
-async function callConfiguredLLM(promptText, responseSchema = null) {
-  const generationConfig = { responseMimeType: "application/json", maxOutputTokens: 8192 };
-  if (responseSchema) generationConfig.responseJsonSchema = responseSchema;
-  if (aiConfig.provider === "ollama") {
-    const res = await fetch(`${aiConfig.ollamaUrl}/api/generate`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ model: aiConfig.ollamaModel, prompt: promptText, stream: false, format: "json" })
-    });
-    if (!res.ok) throw new Error("Ollama error");
-    return (await res.json()).response;
+function resetUsageStats() {
+  usageStats = { totalCalls: 0, promptTokens: 0, outputTokens: 0, estimatedPaidUsd: 0, lastLatencyMs: 0 };
+  localStorage.setItem(USAGE_STATS_KEY, JSON.stringify(usageStats));
+  updateUsageTrackerUi();
+  showToast("🔄 Usage stats reset to $0.000");
+}
+
+function recordTokenUsage(promptTokens = 0, outputTokens = 0, latencyMs = 0) {
+  usageStats.totalCalls += 1;
+  usageStats.promptTokens += promptTokens;
+  usageStats.outputTokens += outputTokens;
+  usageStats.lastLatencyMs = latencyMs;
+
+  // Free tier server Gemini or Ollama = $0.000; only track conservative estimate if personal paid cloud key is used
+  if (aiConfig.apiKey && ["openai", "groq", "gemini"].includes(aiConfig.provider)) {
+    const inCost = (promptTokens / 1_000_000) * 0.25;
+    const outCost = (outputTokens / 1_000_000) * 1.50;
+    usageStats.estimatedPaidUsd += inCost + outCost;
   }
+  localStorage.setItem(USAGE_STATS_KEY, JSON.stringify(usageStats));
+  updateUsageTrackerUi();
+}
+
+function updateUsageTrackerUi() {
+  const trackerEl = document.getElementById("spendTrackerText");
+  if (trackerEl) trackerEl.textContent = `$${usageStats.estimatedPaidUsd.toFixed(4)} est.`;
+  const badge = document.getElementById("engineSpeedBadge");
+  if (badge) {
+    const pLabel = aiConfig.provider === "gemini" ? "Flash-Lite" : aiConfig.provider.toUpperCase();
+    const costLabel = aiConfig.apiKey ? `$${usageStats.estimatedPaidUsd.toFixed(2)}/${(aiConfig.budgetCapUsd || 3).toFixed(0)}` : "$0 Free";
+    badge.textContent = usageStats.lastLatencyMs > 0
+      ? `⚡ ${pLabel} • ${(usageStats.lastLatencyMs / 1000).toFixed(1)}s • ${costLabel}`
+      : `⚡ ${pLabel} • ${costLabel}`;
+  }
+}
+
+async function fetchJsonWithTimeout(url, options, timeoutMs = 45000) {
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const response = await fetch(url, { ...options, signal: controller.signal });
+    let data;
+    try {
+      data = await response.json();
+    } catch (error) {
+      if (controller.signal.aborted) throw error;
+      throw new Error(`Invalid JSON response (HTTP ${response.status})`);
+    }
+    return { response, data };
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error(`Request timed out after ${Math.round(timeoutMs / 1000)}s.`);
+    }
+    throw error;
+  } finally {
+    clearTimeout(timeoutId);
+  }
+}
+
+async function callConfiguredLLM(promptText, responseSchema = null, opts = {}) {
+  if (aiConfig.enforceBudgetCap && aiConfig.apiKey && usageStats.estimatedPaidUsd >= (aiConfig.budgetCapUsd || 3.0)) {
+    throw new Error(`Safety cap ($${(aiConfig.budgetCapUsd || 3.0).toFixed(2)}) reached. Using $0 Smart Local Mode.`);
+  }
+
+  const startedAt = performance.now();
+  const maxOutputTokens = opts.maxOutputTokens || 3600;
+  const generationConfig = {
+    responseMimeType: opts.plainText ? "text/plain" : "application/json",
+    maxOutputTokens,
+    temperature: 0.35
+  };
+  if (responseSchema && !opts.plainText) generationConfig.responseJsonSchema = responseSchema;
+
+  if (aiConfig.provider === "ollama") {
+    const body = { model: aiConfig.ollamaModel, prompt: promptText, stream: false };
+    if (!opts.plainText) body.format = "json";
+    const res = await fetch(`${aiConfig.ollamaUrl}/api/generate`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body)
+    });
+    if (!res.ok) throw new Error("Ollama server error");
+    const json = await res.json();
+    recordTokenUsage(json.prompt_eval_count || 400, json.eval_count || 600, Math.round(performance.now() - startedAt));
+    return { text: json.response, model: aiConfig.ollamaModel, latencyMs: Math.round(performance.now() - startedAt), cached: false };
+  }
+
   if (aiConfig.provider === "gemini") {
     if (!aiConfig.apiKey) {
       if (location.protocol === "file:") {
-        throw new Error("Gemini needs the deployed Vercel app or a local API server; opening index.html directly cannot reach /api/gemini.");
+        throw new Error("Run `npm start` locally or deploy to Vercel to reach /api/gemini.");
       }
       const { response: proxyRes, data: proxyData } = await fetchJsonWithTimeout("/api/gemini", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ prompt: promptText, responseJsonSchema: responseSchema })
+        body: JSON.stringify({
+          prompt: promptText,
+          responseJsonSchema: opts.plainText ? null : responseSchema,
+          maxOutputTokens,
+          bypassCache: Boolean(opts.bypassCache)
+        })
       });
-      if (proxyRes.status === 404) throw new Error("Gemini endpoint /api/gemini was not found. Deploy the project to Vercel.");
-      if (proxyRes.ok && proxyData.text) return proxyData.text;
-      throw new Error(proxyData.error || `Gemini service returned HTTP ${proxyRes.status}.`);
+      if (proxyRes.status === 404) throw new Error("Endpoint /api/gemini not found. Run `npm start` or deploy to Vercel.");
+      if (proxyRes.ok && proxyData.text) {
+        const lat = proxyData.latencyMs ?? Math.round(performance.now() - startedAt);
+        recordTokenUsage(proxyData.usage?.promptTokens || 0, proxyData.usage?.outputTokens || 0, lat);
+        return { text: proxyData.text, model: proxyData.model || "gemini-3.5-flash-lite", latencyMs: lat, cached: Boolean(proxyData.cached) };
+      }
+      throw new Error(proxyData.error || `Gemini service HTTP ${proxyRes.status}`);
     }
+
     let lastError = "Gemini API request failed.";
-    for (const model of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite"]) {
-      const { response: res, data } = await fetchJsonWithTimeout(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(aiConfig.apiKey)}`, {
-        method: "POST", headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ contents: [{ parts: [{ text: promptText }] }], generationConfig })
-      });
+    for (const model of ["gemini-3.5-flash-lite", "gemini-3.1-flash-lite", "gemini-2.5-flash"]) {
+      const { response: res, data } = await fetchJsonWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(aiConfig.apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ contents: [{ parts: [{ text: promptText }] }], generationConfig })
+        }
+      );
       const candidate = data.candidates?.[0];
       if (res.ok && candidate?.finishReason === "MAX_TOKENS") {
-        lastError = `Gemini reached the output token limit for ${model}; try a smaller lesson.`;
+        lastError = `Token limit reached on ${model}`;
         continue;
       }
-      if (res.ok && candidate?.content?.parts?.[0]?.text) return candidate.content.parts[0].text;
-      lastError = data?.error?.message || `Gemini API returned HTTP ${res.status} for ${model}.`;
-      if ([400, 401, 403].includes(res.status)) throw new Error(lastError);
+      if (res.ok && candidate?.content?.parts?.[0]?.text) {
+        const lat = Math.round(performance.now() - startedAt);
+        recordTokenUsage(
+          data?.usageMetadata?.promptTokenCount || 450,
+          data?.usageMetadata?.candidatesTokenCount || 850,
+          lat
+        );
+        return { text: candidate.content.parts[0].text, model, latencyMs: lat, cached: false };
+      }
+      lastError = data?.error?.message || `Gemini HTTP ${res.status}`;
+      if ([401, 403].includes(res.status)) throw new Error(lastError);
     }
     throw new Error(lastError);
   }
+
   if ((aiConfig.provider === "openai" || aiConfig.provider === "groq") && aiConfig.apiKey) {
-    const endpoint = aiConfig.provider === "groq" ? "https://api.groq.com/openai/v1/chat/completions" : "https://api.openai.com/v1/chat/completions";
+    const endpoint = aiConfig.provider === "groq"
+      ? "https://api.groq.com/openai/v1/chat/completions"
+      : "https://api.openai.com/v1/chat/completions";
     const model = aiConfig.provider === "groq" ? "llama-3.3-70b-versatile" : (aiConfig.openaiModel || "gpt-4o-mini");
+    const payload = {
+      model,
+      temperature: 0.35,
+      messages: [{ role: "user", content: promptText }]
+    };
+    if (!opts.plainText) payload.response_format = { type: "json_object" };
     const res = await fetch(endpoint, {
-      method: "POST", headers: { "Content-Type": "application/json", "Authorization": `Bearer ${aiConfig.apiKey}` },
-      body: JSON.stringify({ model, response_format: { type: "json_object" }, messages: [{ role: "user", content: promptText }] })
+      method: "POST",
+      headers: { "Content-Type": "application/json", "Authorization": `Bearer ${aiConfig.apiKey}` },
+      body: JSON.stringify(payload)
     });
-    if (!res.ok) throw new Error("Cloud API error");
-    return (await res.json()).choices[0].message.content;
+    if (!res.ok) throw new Error(`${aiConfig.provider.toUpperCase()} API error (${res.status})`);
+    const json = await res.json();
+    const lat = Math.round(performance.now() - startedAt);
+    recordTokenUsage(json.usage?.prompt_tokens || 450, json.usage?.completion_tokens || 850, lat);
+    return { text: json.choices[0].message.content, model, latencyMs: lat, cached: false };
   }
-  throw new Error("No active AI provider configured");
+
+  throw new Error("Add an API key in 🤖 AI Engine or run with GEMINI_API_KEY.");
 }
 
-async function generateChapterWithAI(ch, forceRefresh = false) {
+async function generateChapterWithAI(ch, forceRefresh = false, isBackgroundPrefetch = false) {
+  if (!ch) return;
   if (!chapterNeedsAI(ch) && !forceRefresh) return;
-  ch.aiGenerationFailed = false;
-  if (activeBook.chapters[activeChapterIdx] === ch) loadChapterVisuals(ch);
-  const banner = document.getElementById("aiStatusBanner"), statusText = document.getElementById("aiBannerText");
-  banner.classList.remove("hidden"); banner.classList.add("generating");
-  statusText.textContent = `🤖 ${aiConfig.provider.toUpperCase()} is crafting Story, Study Cheat Sheet, Quiz & Custom SVG Visuals for Chapter ${ch.number}...`;
 
-  const prompt = `You are a world-class educator and master storyteller. Analyze this book chapter and return ONLY valid JSON.
-Book: "${activeBook.title}" by ${activeBook.author}
+  const bookRef = window.activeBook;
+  const reqKey = `${normalizeStr(bookRef.title)}-ch-${ch.number}`;
+  if (inFlightRequests.has(reqKey) && !forceRefresh) {
+    return inFlightRequests.get(reqKey);
+  }
+
+  const banner = document.getElementById("aiStatusBanner");
+  const statusText = document.getElementById("aiBannerText");
+  const telemetryEl = document.getElementById("aiTelemetryBadge");
+
+  if (!isBackgroundPrefetch && bookRef.chapters[window.activeChapterIdx] === ch) {
+    banner.classList.remove("hidden");
+    banner.classList.add("generating");
+    telemetryEl.classList.add("hidden");
+    statusText.textContent = `⚡ ${aiConfig.provider.toUpperCase()} Flash-Lite is synthesizing Story, Blueprint, Graphs & Quiz for Ch. ${ch.number}...`;
+  }
+
+  const sourceSlice = (ch.rawExcerpt || (ch.storyNarrative || []).join(" ")).slice(0, 2800);
+  const prompt = `Analyze this book chapter as a master storyteller and analytical educator. Return ONLY valid JSON.
+Book: "${bookRef.title}" by ${bookRef.author} (${bookRef.category})
 Chapter ${ch.number}: "${ch.title}"
-Source Material: """${(ch.rawExcerpt || ch.storyNarrative.join(" ")).slice(0, 3200)}"""
+Source Excerpt: """${sourceSlice}"""
 
-Return strictly this JSON:
-{
-  "cleanTitle": "Clear, engaging chapter title",
-  "storyNarrative": ["3 concise vivid storytelling sentences teaching this chapter's lesson naturally"],
-  "studyNarrative": ["3 concise academic sentences explaining the concepts and mechanisms"],
-  "storyMoral": "One memorable metaphor or moral takeaway",
-  "studyTakeaway": "One concise analytical takeaway",
-  "storyCharacters": ["Key Character or Concept 1 (Role)", "Key Character or Theme 2 (Role)"],
-  "storyNextBridge": "One sentence bridging this story to the next lesson",
-  "chapterSummary": "2-sentence executive summary of this chapter",
-  "pointsToRemember": ["High-yield point 1", "High-yield point 2", "High-yield point 3"],
-  "topicsCovered": ["Topic 1", "Topic 2", "Topic 3"],
-  "storySvg": "A valid colorful 800x350 <svg viewBox='0 0 800 350'>...</svg> scene using at most 10 simple shapes and short labels; no scripts, filters, or long paths; keep SVG under 1400 characters",
-  "studySvg": "A valid dark-blueprint 800x350 <svg viewBox='0 0 800 350'>...</svg> concept flowchart using at most 10 simple boxes/arrows and short labels; no scripts, filters, or long paths; keep SVG under 1400 characters",
-  "definitions": [
-    {"term": "Term 1", "cat": "Category", "def": "Clear definition", "ex": "Concrete example"},
-    {"term": "Term 2", "cat": "Category", "def": "Clear definition", "ex": "Concrete example"}
-  ],
-  "quiz": [
-    {"q": "Conceptual question 1", "options": ["Correct", "Wrong 1", "Wrong 2"], "answer": 0, "explanation": "Why this is right"},
-    {"q": "Conceptual question 2", "options": ["Wrong 1", "Correct", "Wrong 2"], "answer": 1, "explanation": "Why this is right"}
-  ]
-}`;
+JSON Requirements:
+- cleanTitle: Crisp, compelling chapter title
+- storyNarrative: 4 vivid, immersive storytelling sentences teaching the chapter naturally
+- studyNarrative: 4 rigorous academic sentences explaining mechanisms, formulas, or frameworks
+- storyMoral: 1 memorable metaphor or moral
+- studyTakeaway: 1 high-precision analytical takeaway
+- storyCharacters: 2-3 key figures, archetypes, or metaphors with roles in parentheses
+- storyNextBridge: 1 sentence connecting to what comes next
+- chapterSummary: 2-sentence executive summary
+- pointsToRemember: 4 high-yield study bullets
+- topicsCovered: 3-4 concise concept tags
+- visualScene: {
+    "theme": one of ["compass_voyage","citadel_library","mountain_summit","clockwork_forge","neural_constellation","alchemical_garden","storm_lighthouse","prism_horizon"],
+    "symbol": one of ["compass","lantern","summit","gears","constellation","tree","lighthouse","prism"],
+    "headline": "Short visual title (<52 chars)",
+    "nodes": 3 objects [{"label":"<=20 chars","role":"01 • INPUT / 02 • MECHANISM / 03 • OUTCOME","detail":"1 concise sentence"}]
+  }
+- graphData: {
+    "chart1Title": "Specific dynamic trajectory title",
+    "chart2Title": "Specific analytical pillars title",
+    "lineLabels": 6 short progression labels (e.g. ["W1","M1","M3","M6","M9","M12"]),
+    "primarySeries": 6 integers (0-100) modeling this chapter's core effect,
+    "secondarySeries": 6 integers (0-100) modeling baseline/counterfactual comparison,
+    "primaryLabel": "Short series name",
+    "secondaryLabel": "Short baseline name",
+    "barLabels": 4 chapter-specific driver names (<=20 chars),
+    "barValues": 4 integers (15-99) representing relative leverage/weight,
+    "radarValues": 5 integers (40-99) for [Depth, Utility, Rigor, Clarity, Synthesis]
+  }
+- definitions: 3 flashcards [{"term","cat","def","ex"}]
+- quiz: 3 multiple-choice questions [{"q","options":[3 choices],"answer":0-2,"explanation"}]`;
+
+  const task = (async () => {
+    try {
+      const result = await callConfiguredLLM(prompt, CHAPTER_RESPONSE_SCHEMA, {
+        maxOutputTokens: 3200,
+        bypassCache: forceRefresh
+      });
+      const parsed = JSON.parse(result.text.replace(/```json|```/g, "").trim());
+
+      if (parsed.cleanTitle) ch.title = parsed.cleanTitle;
+      if (Array.isArray(parsed.storyNarrative) && parsed.storyNarrative.length) ch.storyNarrative = parsed.storyNarrative;
+      if (Array.isArray(parsed.studyNarrative) && parsed.studyNarrative.length) ch.studyNarrative = parsed.studyNarrative;
+      if (parsed.storyMoral) ch.storyMoral = parsed.storyMoral;
+      if (parsed.studyTakeaway) ch.studyTakeaway = parsed.studyTakeaway;
+      if (Array.isArray(parsed.storyCharacters) && parsed.storyCharacters.length) ch.storyCharacters = parsed.storyCharacters;
+      if (parsed.storyNextBridge) ch.storyNextBridge = parsed.storyNextBridge;
+      if (parsed.chapterSummary) ch.chapterSummary = parsed.chapterSummary;
+      if (Array.isArray(parsed.pointsToRemember) && parsed.pointsToRemember.length) ch.pointsToRemember = parsed.pointsToRemember;
+      if (Array.isArray(parsed.topicsCovered) && parsed.topicsCovered.length) ch.topicsCovered = parsed.topicsCovered;
+      if (parsed.visualScene && typeof parsed.visualScene === "object") {
+        ch.visualScene = parsed.visualScene;
+        ch.storyVisualCaption = `Studio Scene: ${parsed.visualScene.headline || ch.title}`;
+        ch.studyVisualCaption = `Systems Blueprint: ${(parsed.visualScene.nodes || []).map(n => n.label).join(" → ") || ch.title}`;
+      }
+      if (parsed.graphData && typeof parsed.graphData === "object") ch.graphData = parsed.graphData;
+      if (Array.isArray(parsed.definitions) && parsed.definitions.length) ch.definitions = parsed.definitions;
+      if (Array.isArray(parsed.quiz) && parsed.quiz.length) ch.quiz = parsed.quiz;
+
+      ch.aiEnhanced = true;
+      ch.aiModelUsed = result.model;
+      ch.aiLatencyMs = result.latencyMs;
+      saveBookToUserShelf(bookRef);
+
+      if (window.activeBook === bookRef && bookRef.chapters[window.activeChapterIdx] === ch) {
+        banner.classList.remove("hidden", "generating");
+        statusText.textContent = `✨ AI-Enhanced Lesson, Blueprint & Calibrated Graphs (${result.model})`;
+        telemetryEl.textContent = result.cached ? "⚡ Instant Cache (0ms)" : `⚡ ${(result.latencyMs / 1000).toFixed(1)}s`;
+        telemetryEl.classList.remove("hidden");
+        dirtyTabs.add("quiz");
+        renderBookWorkspace();
+        if (!isBackgroundPrefetch) showToast(`✨ Chapter ${ch.number} enhanced in ${(result.latencyMs / 1000).toFixed(1)}s!`);
+      } else {
+        renderChapterListOnly();
+      }
+
+      if (!isBackgroundPrefetch) scheduleNextChapterPrefetch();
+    } catch (err) {
+      if (!isBackgroundPrefetch && window.activeBook === bookRef && bookRef.chapters[window.activeChapterIdx] === ch) {
+        banner.classList.remove("generating");
+        banner.classList.remove("hidden");
+        statusText.textContent = `📐 Smart Local Synthesis Active (${err.message})`;
+        telemetryEl.classList.add("hidden");
+        renderChapterContent();
+      }
+    } finally {
+      inFlightRequests.delete(reqKey);
+    }
+  })();
+
+  inFlightRequests.set(reqKey, task);
+  return task;
+}
+
+function scheduleNextChapterPrefetch() {
+  clearTimeout(prefetchTimer);
+  if (!aiConfig.prefetchNext) return;
+  const nextCh = window.activeBook?.chapters?.[window.activeChapterIdx + 1];
+  if (!nextCh || !chapterNeedsAI(nextCh)) return;
+
+  prefetchTimer = setTimeout(() => {
+    if (window.activeBook?.chapters?.[window.activeChapterIdx + 1] === nextCh && chapterNeedsAI(nextCh)) {
+      generateChapterWithAI(nextCh, false, true);
+    }
+  }, 1600);
+}
+
+async function askChapterLens(mode) {
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  if (!ch) return;
+  const outEl = document.getElementById("chapterLensOutput");
+  const inp = document.getElementById("chapterQuestionInput");
+  const btn = document.getElementById("askLensBtn");
+
+  let question = "";
+  if (mode === "eli12") question = "Explain this chapter's core idea simply using an everyday analogy a 12-year-old would never forget.";
+  else if (mode === "action") question = "Give me a concrete 3-step daily action checklist I can apply today from this chapter.";
+  else if (mode === "counter") question = "What is the strongest nuance, boundary condition, or critical counterpoint to this chapter's thesis?";
+  else {
+    question = inp.value.trim();
+    if (!question) { inp.focus(); return; }
+  }
+
+  outEl.classList.remove("hidden");
+  outEl.textContent = "⚡ Thinking with Flash-Lite...";
+  if (btn) btn.disabled = true;
+
+  const prompt = `Book: "${window.activeBook.title}" by ${window.activeBook.author}
+Chapter ${ch.number}: "${ch.title}"
+Context: ${(ch.studyNarrative || []).join(" ")} ${ch.chapterSummary || ""}
+Reader Request: ${question}
+
+Return ONLY JSON: {"answer": "Concise, high-impact response in 3-5 short bullet points or sentences"}`;
 
   try {
-    const rawJson = await callConfiguredLLM(prompt, CHAPTER_RESPONSE_SCHEMA);
-    const parsed = JSON.parse(rawJson.replace(/```json|```/g, "").trim());
-    if (parsed.cleanTitle) ch.title = parsed.cleanTitle;
-    if (Array.isArray(parsed.storyNarrative) && parsed.storyNarrative.length) ch.storyNarrative = parsed.storyNarrative;
-    if (Array.isArray(parsed.studyNarrative) && parsed.studyNarrative.length) ch.studyNarrative = parsed.studyNarrative;
-    if (parsed.storyMoral) ch.storyMoral = parsed.storyMoral;
-    if (parsed.studyTakeaway) ch.studyTakeaway = parsed.studyTakeaway;
-    if (Array.isArray(parsed.storyCharacters)) ch.storyCharacters = parsed.storyCharacters;
-    if (parsed.storyNextBridge) ch.storyNextBridge = parsed.storyNextBridge;
-    if (parsed.chapterSummary) ch.chapterSummary = parsed.chapterSummary;
-    if (Array.isArray(parsed.pointsToRemember)) ch.pointsToRemember = parsed.pointsToRemember;
-    if (Array.isArray(parsed.topicsCovered)) ch.topicsCovered = parsed.topicsCovered;
-    if (parsed.storySvg && parsed.storySvg.includes("<svg")) ch.storySvg = parsed.storySvg.replace(/<script[\s\S]*?<\/script>/gi, "");
-    if (parsed.studySvg && parsed.studySvg.includes("<svg")) ch.studySvg = parsed.studySvg.replace(/<script[\s\S]*?<\/script>/gi, "");
-    if (Array.isArray(parsed.definitions) && parsed.definitions.length) ch.definitions = parsed.definitions;
-    if (Array.isArray(parsed.quiz) && parsed.quiz.length) ch.quiz = parsed.quiz;
-
-    ch.aiEnhanced = true;
-    ch.aiGenerationFailed = !ch.storySvg || !ch.studySvg;
-    saveBookToUserShelf(activeBook); banner.classList.remove("generating");
-    statusText.textContent = ch.aiGenerationFailed
-      ? `⚠️ ${aiConfig.provider.toUpperCase()} returned no SVG; showing the local visual instead.`
-      : `✨ AI-Generated Lesson & Custom Visuals (${aiConfig.provider.toUpperCase()})`;
-    renderBookWorkspace();
-    showToast(`✨ Chapter ${ch.number} generated by AI!`);
-  } catch (err) {
-    ch.aiGenerationFailed = true;
-    banner.classList.remove("generating");
-    statusText.textContent = `⚠️ AI: ${err.message} — Using Smart Local Mode`;
-    if (activeBook.chapters[activeChapterIdx] === ch) renderChapterContent();
+    const res = await callConfiguredLLM(prompt, {
+      type: "object",
+      properties: { answer: { type: "string" } },
+      required: ["answer"]
+    }, { maxOutputTokens: 700 });
+    const parsed = JSON.parse(res.text.replace(/```json|```/g, "").trim());
+    outEl.textContent = parsed.answer || res.text;
+  } catch {
+    // Instant local fallback insight so the feature always works even offline!
+    if (mode === "eli12") {
+      outEl.textContent = `💡 Simple Analogy: ${ch.storyMoral}\nIn plain words: ${ch.chapterSummary || ch.studyTakeaway}`;
+    } else if (mode === "action") {
+      outEl.textContent = `🛠️ 3-Step Action Plan:\n1. Spot the trigger: Focus on ${(ch.topicsCovered || ["the core cue"])[0]}.\n2. Apply the 2-minute version: ${(ch.pointsToRemember || [ch.studyTakeaway])[0]}\n3. Track one daily win before bed to reinforce identity.`;
+    } else {
+      outEl.textContent = `📐 Core Synthesis: ${ch.studyTakeaway}\nKey Point: ${(ch.pointsToRemember || [])[1] || ch.storyMoral}`;
+    }
+  } finally {
+    if (btn) btn.disabled = false;
   }
 }
 
 async function generateBookStorySummaryWithAI() {
-  showToast("🤖 Synthesizing 4-Act Book Story...");
-  const allTitles = activeBook.chapters.map(c => `Ch.${c.number}: ${c.title}`).join("; ");
-  const prompt = `Summarize "${activeBook.title}" by ${activeBook.author} (${allTitles}) into a 4-Act Story. Return ONLY JSON:
+  showToast("⚡ Synthesizing 4-Act Book Story...");
+  const allTitles = window.activeBook.chapters.slice(0, 20).map(c => `Ch.${c.number}: ${c.title}`).join("; ");
+  const prompt = `Summarize "${window.activeBook.title}" by ${window.activeBook.author} (${allTitles}) into a vivid 4-Act Story Arc. Return ONLY JSON:
 {
   "summaryIntro": "Engaging 2-sentence story hook",
   "storyActs": [
     {"act": "Act I: The Spark", "title": "Title", "story": "2-3 vivid sentences"},
-    {"act": "Act II: The Rising Conflict", "title": "Title", "story": "2-3 vivid sentences"},
-    {"act": "Act III: The Breakthrough", "title": "Title", "story": "2-3 vivid sentences"},
+    {"act": "Act II: The Hidden Forces", "title": "Title", "story": "2-3 vivid sentences"},
+    {"act": "Act III: The Crucible", "title": "Title", "story": "2-3 vivid sentences"},
     {"act": "Act IV: The Legacy", "title": "Title", "story": "2-3 vivid sentences"}
   ]
 }`;
   try {
-    const parsed = JSON.parse((await callConfiguredLLM(prompt)).replace(/```json|```/g, "").trim());
-    if (parsed.summaryIntro) activeBook.summaryIntro = parsed.summaryIntro;
-    if (Array.isArray(parsed.storyActs)) activeBook.storyActs = parsed.storyActs;
+    const res = await callConfiguredLLM(prompt, null, { maxOutputTokens: 1500, bypassCache: true });
+    const parsed = JSON.parse(res.text.replace(/```json|```/g, "").trim());
+    if (parsed.summaryIntro) window.activeBook.summaryIntro = parsed.summaryIntro;
+    if (Array.isArray(parsed.storyActs) && parsed.storyActs.length) window.activeBook.storyActs = parsed.storyActs;
+    saveBookToUserShelf(window.activeBook);
     renderBookStorySummary();
-    showToast("🌟 4-Act Book Story updated by AI!");
-  } catch (e) { showToast(`⚠️ ${e.message}`); }
+    showToast("🌟 4-Act Book Story synthesized!");
+  } catch (e) {
+    showToast(`⚠️ ${e.message}`);
+  }
 }
 
-function autoGenerpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63() {
-  const ch = activeBook.chapters[activeChapterIdx];
+function saveKeyPointsToNotes() {
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  if (!ch) return;
   const notes = getSavedNotes();
-  (ch.pointsToRemember || ch.studyNarrative).slice(0, 3).forEach(pt => {
-    notes.unshift({ ch: `Ch. ${ch.number} (Auto)`, text: pt, date: new Date().toLocaleTimeString() });
+  (ch.pointsToRemember || ch.studyNarrative || []).slice(0, 4).forEach(pt => {
+    if (!notes.some(n => n.text === pt)) {
+      notes.unshift({ ch: `Ch. ${ch.number} (Key Point)`, text: pt, date: new Date().toLocaleDateString() });
+    }
   });
   saveNotesList(notes);
   renderNotesTab();
-  showToast("📝 Added chapter key points to your Study Notes!");
+  showToast("📌 Saved high-yield chapter points to Knowledge Vault!");
 }
 
 /* ==========================================================================
-   2. DRY METADATA FILTER & INTELLIGENT SPEECH PREPROCESSOR
+   2. DRY METADATA FILTER & NATURAL SPEECH PREPROCESSOR
    ========================================================================== */
 function stripDryMetadata(rawText) {
   if (!rawText) return "";
   return String(rawText)
-    .replace(/https?:\/\/\S+|www\.\S+/gi, " ").replace(/\bISBN[-\s:]*[\dXx-]+/gi, " ")
-    .replace(/Copyright\s*©?.*?(\n|$)/gi, " ").replace(/All rights reserved\.?/gi, " ")
-    .replace(/\b(?:Week|Topic|Module|Unit|Lecture|Slide|Page|Part|Sec(?:tion)?)\s*(?:\d+|[IVXLCDM]+)\s*[:\-–.|]?\s*/gi, "")
-    .replace(/^\s*(?:Table of Contents|Contents|Index|Preface|Acknowledgements|Bibliography)\s*$/gim, "")
-    .replace(/\bPage\s+\d+\s+of\s+\d+\b/gi, " ").replace(/(?:^|\s)\d{1,3}\s*$/gm, " ")
-    .replace(/\.{3,}\s*\d+/g, " ").replace(/[\r\n]+/g, " ").replace(/\s{2,}/g, " ").trim();
+    .replace(/https?:\/\/\S+|www\.\S+/gi, " ")
+    .replace(/\bISBN[-\s:]*[\dXx-]+/gi, " ")
+    .replace(/Copyright\s*©?.*?(\n|$)/gi, " ")
+    .replace(/All rights reserved\.?/gi, " ")
+    .replace(/\bPage\s+\d+\s+of\s+\d+\b/gi, " ")
+    .replace(/(?:^|\s)\d{1,3}\s*$/gm, " ")
+    .replace(/\.{3,}\s*\d+/g, " ")
+    .replace(/\s{2,}/g, " ")
+    .trim();
 }
 
 function prepareSpeechText(rawText) {
   if (!rawText) return "";
-  return stripDryMetadata(rawText).replace(/[*_`~#<>[\]{}|\\]/g, " ")
-    .replace(/\bCh\.\s*(\d+)/gi, "Chapter $1").replace(/\bDr\./g, "Doctor").replace(/\be\.g\./gi, "for example")
-    .replace(/\bi\.e\./gi, "that is").replace(/\bvs\./gi, "versus").replace(/\betc\./gi, "and so on")
+  return stripDryMetadata(rawText)
+    .replace(/[*_`~#<>[\]{}|\\]/g, " ")
+    .replace(/\bCh\.\s*(\d+)/gi, "Chapter $1")
+    .replace(/\bDr\./g, "Doctor")
+    .replace(/\be\.g\./gi, "for example")
+    .replace(/\bi\.e\./gi, "that is")
+    .replace(/\bvs\./gi, "versus")
+    .replace(/\betc\./gi, "and so on")
     .replace(/(\d+(?:\.\d+)?)\s*\^\s*(\d+(?:\.\d+)?)/g, "$1 to the power of $2")
-    .replace(/(\d+)\s*x\b/gi, "$1 times").replace(/%/g, " percent").replace(/\s*&\s*/g, " and ")
-    .replace(/\s*→\s*|\s*->\s*/g, " leads to ").replace(/\s*=\s*/g, " equals ").replace(/\s*\+\s*/g, " plus ")
-    .replace(/([A-Za-z0-9])\s*\/\s*([A-Za-z0-9])/g, "$1 or $2").replace(/\//g, " ")
-    .replace(/\.{2,}/g, ", ").replace(/[•▪▫◦–—]/g, ", ").replace(/["'“”‘’()]/g, " ")
-    .replace(/\s+([.,!?;:])/g, "$1").replace(/([.,!?;:])\1+/g, "$1").replace(/\s{2,}/g, " ").trim().replace(/[.,;:]+$/, "");
+    .replace(/(\d+(?:\.\d+)?)\s*x\b/gi, "$1 times")
+    .replace(/%/g, " percent")
+    .replace(/\s*&\s*/g, " and ")
+    .replace(/\s*→\s*|\s*->\s*/g, " leads to ")
+    .replace(/\s*=\s*/g, " equals ")
+    .replace(/\s*\+\s*/g, " plus ")
+    .replace(/([A-Za-z0-9])\s*\/\s*([A-Za-z0-9])/g, "$1 or $2")
+    .replace(/\//g, " ")
+    .replace(/\.{2,}/g, ", ")
+    .replace(/[•▪▫◦–—]/g, ", ")
+    .replace(/["'“”‘’()]/g, " ")
+    .replace(/\s+([.,!?;:])/g, "$1")
+    .replace(/([.,!?;:])\1+/g, "$1")
+    .replace(/\s{2,}/g, " ")
+    .trim()
+    .replace(/[.,;:]+$/, "");
 }
 
 function loadAvailableVoices() {
@@ -424,7 +938,7 @@ function loadAvailableVoices() {
   availableVoices = ranked;
   const sel = document.getElementById("voiceSelect");
   if (sel) {
-    sel.innerHTML = ranked.slice(0, 12).map(v => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name.slice(0, 32))} (${v.lang})</option>`).join("");
+    sel.innerHTML = ranked.slice(0, 14).map(v => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name.slice(0, 34))} (${escapeHtml(v.lang)})</option>`).join("");
     if (!selectedVoiceURI && ranked[0]) selectedVoiceURI = ranked[0].voiceURI;
     sel.value = selectedVoiceURI;
   }
@@ -432,57 +946,8 @@ function loadAvailableVoices() {
 if ("speechSynthesis" in window) window.speechSynthesis.onvoiceschanged = loadAvailableVoices;
 
 /* ==========================================================================
-   3. HYBRID VISUAL ENGINE (AI SVG + PROCEDURAL CANVAS)
+   3. PERSONALIZED TRENDING CAROUSEL & CACHED GOOGLE BOOKS HD COVERS
    ========================================================================== */
-function renderProceduralCanvasArt(canvas, chapter, mode, seedOffset = 0) {
-  if (!canvas) return;
-  const rect = canvas.parentElement.getBoundingClientRect();
-  const w = rect.width || 800, h = rect.height || 350, dpr = window.devicePixelRatio || 1;
-  canvas.width = w * dpr; canvas.height = h * dpr;
-  const ctx = canvas.getContext("2d"); ctx.scale(dpr, dpr);
-  const seed = (chapter.number * 97 + visualSeed + seedOffset) % 360;
-  if (mode === "story") {
-    const sky = ctx.createLinearGradient(0, 0, w, h);
-    sky.addColorStop(0, `hsl(${(seed + 220) % 360}, 52%, 12%)`);
-    sky.addColorStop(0.55, `hsl(${(seed + 260) % 360}, 48%, 18%)`);
-    sky.addColorStop(1, `hsl(${(seed + 20) % 360}, 65%, 16%)`);
-    ctx.fillStyle = sky; ctx.fillRect(0, 0, w, h);
-    const orbX = w * (0.3 + ((seed % 40) / 100)), orbY = h * 0.36;
-    const glow = ctx.createRadialGradient(orbX, orbY, 12, orbX, orbY, 170);
-    glow.addColorStop(0, "rgba(251, 191, 36, 0.85)"); glow.addColorStop(0.35, "rgba(236, 72, 153, 0.32)"); glow.addColorStop(1, "rgba(0, 0, 0, 0)");
-    ctx.fillStyle = glow; ctx.beginPath(); ctx.arc(orbX, orbY, 170, 0, Math.PI * 2); ctx.fill();
-    for (let i = 0; i < 65; i++) {
-      ctx.fillStyle = `rgba(255, 250, 235, ${0.35 + (i % 5) * 0.12})`;
-      ctx.beginPath(); ctx.arc(((i * 137 + seed * 13) % w), ((i * 89 + seed * 7) % (h * 0.68)), (i % 3 === 0) ? 1.8 : 0.9, 0, Math.PI * 2); ctx.fill();
-    }
-    const drawRidge = (yBase, amp, color, phase) => {
-      ctx.fillStyle = color; ctx.beginPath(); ctx.moveTo(0, h);
-      for (let x = 0; x <= w; x += 18) ctx.lineTo(x, yBase + Math.sin(x * 0.012 + phase) * amp + Math.cos(x * 0.025 + phase) * (amp * 0.4));
-      ctx.lineTo(w, h); ctx.closePath(); ctx.fill();
-    };
-    drawRidge(h * 0.68, 26, "rgba(32, 22, 52, 0.78)", seed * 0.1);
-    drawRidge(h * 0.79, 20, "rgba(18, 13, 30, 0.92)", seed * 0.2 + 2);
-    drawRidge(h * 0.89, 10, "#090710", seed * 0.3 + 4);
-  } else {
-    const bg = ctx.createLinearGradient(0, 0, w, h);
-    bg.addColorStop(0, "#040c18"); bg.addColorStop(1, "#09182d");
-    ctx.fillStyle = bg; ctx.fillRect(0, 0, w, h);
-    ctx.strokeStyle = "rgba(6, 182, 212, 0.11)"; ctx.lineWidth = 1;
-    for (let x = 0; x < w; x += 32) { ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke(); }
-    for (let y = 0; y < h; y += 32) { ctx.beginPath(); ctx.moveTo(0, y); ctx.lineTo(w, y); ctx.stroke(); }
-  }
-}
-
-function buildChapterSvgOverlay(chapter, mode) {
-  const chNum = chapter.number;
-  if (mode === "story") {
-    return `<svg viewBox="0 0 800 350" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg"><g transform="translate(400, 145)"><circle r="56" fill="none" stroke="#f59e0b" stroke-opacity="0.7" stroke-width="1.8" stroke-dasharray="6 4"/><circle r="38" fill="rgba(12, 9, 20, 0.55)" stroke="#ec4899" stroke-width="1.5"/><polygon points="0,-28 7,-7 28,0 7,7 0,28 -7,7 -28,0 -7,-7" fill="#fbbf24" opacity="0.95"/></g><text x="400" y="325" text-anchor="middle" fill="#faf6ee" font-family="Playfair Display, serif" font-size="15" font-style="italic">Chapter ${chNum}: "${escapeHtml(chapter.title.slice(0, 56))}"</text></svg>`;
-  }
-  const defs = chapter.definitions || [];
-  const n1 = defs[0] ? defs[0].term.slice(0, 22) : "Input Trigger", n2 = defs[1] ? defs[1].term.slice(0, 22) : "Core Mechanism", n3 = defs[2] ? defs[2].term.slice(0, 22) : "Equilibrium";
-  return `<svg viewBox="0 0 800 350" width="100%" height="100%" xmlns="http://www.w3.org/2000/svg"><path d="M235,170 L310,170" stroke="#06b6d4" stroke-width="2.5"/><path d="M490,170 L565,170" stroke="#3b82f6" stroke-width="2.5"/><path d="M650,120 Q400,38 150,120" fill="none" stroke="#f59e0b" stroke-width="1.8" stroke-dasharray="5 4"/><text x="400" y="65" text-anchor="middle" fill="#fbbf24" font-family="JetBrains Mono, monospace" font-size="11">CONCEPT FLOW &amp; REINFORCEMENT LOOP</text><g transform="translate(65, 125)"><rect width="170" height="90" rx="12" fill="rgba(9, 20, 36, 0.9)" stroke="#06b6d4" stroke-width="2"/><text x="85" y="28" text-anchor="middle" fill="#06b6d4" font-size="10.5" font-weight="700">01 • CONCEPT</text><text x="85" y="55" text-anchor="middle" fill="#eef6ff" font-size="12.5" font-weight="600">${escapeHtml(n1)}</text></g><g transform="translate(315, 125)"><rect width="170" height="90" rx="12" fill="rgba(9, 20, 36, 0.9)" stroke="#3b82f6" stroke-width="2"/><text x="85" y="28" text-anchor="middle" fill="#3b82f6" font-size="10.5" font-weight="700">02 • MECHANISM</text><text x="85" y="55" text-anchor="middle" fill="#eef6ff" font-size="12.5" font-weight="600">${escapeHtml(n2)}</text></g><g transform="translate(565, 125)"><rect width="170" height="90" rx="12" fill="rgba(9, 20, 36, 0.9)" stroke="#10b981" stroke-width="2"/><text x="85" y="28" text-anchor="middle" fill="#10b981" font-size="10.5" font-weight="700">03 • OUTCOME</text><text x="85" y="55" text-anchor="middle" fill="#eef6ff" font-size="12.5" font-weight="600">${escapeHtml(n3)}</text></g></svg>`;
-}
-
 const TRENDING_BOOKS_CATALOG = [
   { title: "Atomic Habits", author: "James Clear", year: "2018", category: "Behavioral Psychology", tags: ["habits", "behavioral", "psychology", "productivity", "systems"], coverUrl: "https://covers.openlibrary.org/b/id/10521270-L.jpg" },
   { title: "Sapiens", author: "Yuval Noah Harari", year: "2011", category: "History & Anthropology", tags: ["history", "anthropology", "human", "civilization", "science"], coverUrl: "https://covers.openlibrary.org/b/id/8375046-L.jpg" },
@@ -515,22 +980,24 @@ function getPersonalizedCatalog() {
   }).sort((a, b) => b.score - a.score || a.index - b.index);
 }
 
-function renderBookCoverCarousel() {
+function renderTopTrendingCarousel() {
+  const host = document.getElementById("trendingCarouselSection");
+  if (!host) return;
   const catalog = getPersonalizedCatalog();
-  const buildCard = (book, index) => `
-    <button class="carousel-book-card" type="button" onclick="selectCarouselBook(${index})" aria-label="Open ${escapeHtml(book.title)} by ${escapeHtml(book.author)}">
+  const buildCard = (book, idx) => `
+    <button class="carousel-book-card" type="button" onclick="selectCarouselBook(${idx})" aria-label="Open ${escapeHtml(book.title)} by ${escapeHtml(book.author)}">
       <span class="carousel-badge">${book.isForYou ? "✨ For You" : "🔥 Trending"}</span>
-      <img class="carousel-cover" src="${escapeHtml(book.coverUrl)}" data-fallback-src="${escapeHtml(book.fallbackCoverUrl || "")}" alt="Cover of ${escapeHtml(book.title)}" onerror="if(this.dataset.fallbackSrc){this.src=this.dataset.fallbackSrc;this.dataset.fallbackSrc=''}else{this.hidden=true;this.nextElementSibling.hidden=false}" />
+      <img class="carousel-cover" loading="lazy" decoding="async" src="${escapeHtml(book.coverUrl)}" data-fallback-src="${escapeHtml(book.fallbackCoverUrl || "")}" alt="Cover of ${escapeHtml(book.title)}" onerror="if(this.dataset.fallbackSrc){this.src=this.dataset.fallbackSrc;this.dataset.fallbackSrc=''}else{this.hidden=true;this.nextElementSibling.hidden=false}" />
       <span class="carousel-cover-placeholder" hidden aria-hidden="true">📘</span>
       <span class="carousel-book-title">${escapeHtml(book.title)}</span>
       <span class="carousel-book-author">${escapeHtml(book.author)}</span>
     </button>`;
   const cardsHtml = catalog.map(buildCard).join("");
-  return `
+  host.innerHTML = `
     <div class="book-carousel-wrap" role="region" aria-label="Book recommendations">
       <div class="carousel-header-label">
-        <span>📚 Popular Around the World · Picked For You</span>
-        <span class="carousel-hint">Hover or focus to pause · Select a cover to open</span>
+        <span>📚 Popular Around the World · Personalized For Your Shelf</span>
+        <span class="carousel-hint">Hover to pause · Click any cover to open</span>
       </div>
       <div class="carousel-marquee">
         <div class="carousel-track">${cardsHtml}</div>
@@ -539,197 +1006,179 @@ function renderBookCoverCarousel() {
     </div>`;
 }
 
-function renderTopTrendingCarousel() {
-  const host = document.getElementById("trendingCarouselSection");
-  if (host) host.innerHTML = renderBookCoverCarousel();
-}
-
-const WAITING_FAMOUS_COVERS = [
-  { title: "Hogsmeade & Hogwarts", author: "Wizarding World", coverUrl: "assets/covers/hogwarts-hogsmeade.png", localCover: true, imageAlt: "Hogsmeade and Hogwarts signs inside a warmly lit prop shop.", bg: "radial-gradient(circle at 30% 20%, #7c2d12 0%, #1e1b4b 55%, #090d16 100%)" },
-  { title: "Hogwarts Great Hall", author: "Wizarding World", coverUrl: "assets/covers/hogwarts-great-hall.png", localCover: true, imageAlt: "A grand stone hall with vaulted beams and sunlit windows.", bg: "radial-gradient(circle at 50% 25%, #b08a50 0%, #40321f 55%, #090d16 100%)" },
-  { title: "The Winds of Winter", author: "George R. R. Martin", coverUrl: "assets/covers/winds-of-winter.png", localCover: true, imageAlt: "The Winds of Winter title against a snowy forest.", bg: "radial-gradient(circle at 50% 25%, #38bdf8 0%, #1e3a5f 40%, #090d16 100%)" },
-  { title: "The Complete Sherlock Holmes", author: "Arthur Conan Doyle", coverUrl: "assets/covers/complete-sherlock-holmes.png", localCover: true, imageFit: "contain", imageAlt: "The Complete Sherlock Holmes cover with a teal 221B Baker Street doorway.", bg: "radial-gradient(circle at 50% 25%, #0f766e 0%, #134e4a 50%, #090d16 100%)" }
-];
-const googleBooksCoverRequests = new Map();
-let waitingCoverIndex = 0;
-let waitingCoverTimer = null;
-
 function getBestGoogleBookCover(imageLinks) {
   const imageUrl = imageLinks && (imageLinks.extraLarge || imageLinks.large || imageLinks.medium || imageLinks.small || imageLinks.thumbnail || imageLinks.smallThumbnail);
   if (!imageUrl) return "";
   try {
     const url = new URL(imageUrl);
     url.protocol = "https:";
-    url.searchParams.set("zoom", "3");
+    url.searchParams.set("zoom", "2");
     return url.href;
-  } catch (error) {
-    console.warn("Google Books returned an invalid cover URL.", error);
+  } catch {
     return "";
   }
 }
 
-async function fetchGoogleBookCover(book) {
-  const cacheKey = normalizeStr(`${book.title} ${book.author}`);
-  if (googleBooksCoverRequests.has(cacheKey)) return googleBooksCoverRequests.get(cacheKey);
-  const request = (async () => {
-    try {
-      const query = `intitle:"${book.title}" inauthor:"${book.author}"`;
-      const response = await fetch(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(query)}&maxResults=5&printType=books`);
-      if (!response.ok) return { error: new Error(`Google Books returned ${response.status}`), status: response.status };
-      const data = await response.json();
-      const targetTitle = normalizeStr(book.title);
-      const match = (data.items || []).find(volume => normalizeStr(volume.volumeInfo?.title).includes(targetTitle));
-      return { coverUrl: match ? getBestGoogleBookCover(match.volumeInfo?.imageLinks) : "" };
-    } catch (error) {
-      return { error, status: 0 };
-    }
-  })();
-  googleBooksCoverRequests.set(cacheKey, request);
-  return request;
-}
-
 async function loadGoogleBookCovers() {
-  const booksByTitle = new Map();
-  [...TRENDING_BOOKS_CATALOG, ...WAITING_FAMOUS_COVERS].forEach(book => {
-    if (!book.coverUrl || book.localCover) return;
+  const cacheObj = loadJsonStorage(COVER_CACHE_KEY, { ts: 0, urls: {} });
+  const now = Date.now();
+  const isFresh = now - (cacheObj.ts || 0) < 1000 * 60 * 60 * 24 * 7; // 7-day cache
+  const urls = cacheObj.urls || {};
+
+  let updated = false;
+  const toFetch = [];
+
+  TRENDING_BOOKS_CATALOG.forEach(book => {
     const key = normalizeStr(`${book.title} ${book.author}`);
-    if (!booksByTitle.has(key)) booksByTitle.set(key, []);
-    booksByTitle.get(key).push(book);
-  });
-  const books = Array.from(booksByTitle.values());
-  let trendingUpdated = false, waitingUpdated = false;
-  for (let index = 0; index < books.length; index += 3) {
-    const results = await Promise.all(books.slice(index, index + 3).map(async group => ({
-      group,
-      result: await fetchGoogleBookCover(group[0])
-    })));
-    const failures = results.filter(entry => entry.result.error);
-    results.forEach(({ group, result }) => {
-      if (!result.coverUrl) return;
-      group.forEach(book => {
-        if (!book.fallbackCoverUrl) book.fallbackCoverUrl = book.coverUrl;
-        book.coverUrl = result.coverUrl;
-        if (TRENDING_BOOKS_CATALOG.includes(book)) trendingUpdated = true;
-        if (WAITING_FAMOUS_COVERS.includes(book)) waitingUpdated = true;
-      });
-    });
-    if (failures.length) {
-      const rateLimited = failures.some(entry => entry.result.status === 429);
-      console.warn(
-        rateLimited
-          ? "Google Books cover requests were rate limited; keeping the bundled cover fallbacks."
-          : "Some Google Books cover requests failed; keeping the bundled cover fallbacks.",
-        failures[0].result.error
-      );
-      break;
+    if (isFresh && urls[key]) {
+      if (!book.fallbackCoverUrl) book.fallbackCoverUrl = book.coverUrl;
+      book.coverUrl = urls[key];
+      updated = true;
+    } else {
+      toFetch.push({ book, key });
     }
+  });
+
+  if (updated) renderTopTrendingCarousel();
+  if (!toFetch.length) return;
+
+  for (let i = 0; i < toFetch.length; i += 4) {
+    const batch = toFetch.slice(i, i + 4);
+    const results = await Promise.all(batch.map(async ({ book, key }) => {
+      try {
+        const q = `intitle:"${book.title}" inauthor:"${book.author}"`;
+        const res = await fetch(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(q)}&maxResults=3&printType=books`);
+        if (!res.ok) return { key, url: "", status: res.status };
+        const data = await res.json();
+        const target = normalizeStr(book.title);
+        const match = (data.items || []).find(v => normalizeStr(v.volumeInfo?.title).includes(target));
+        return { book, key, url: match ? getBestGoogleBookCover(match.volumeInfo?.imageLinks) : "", status: 200 };
+      } catch {
+        return { book, key, url: "", status: 0 };
+      }
+    }));
+
+    let hitRateLimit = false;
+    results.forEach(({ book, key, url, status }) => {
+      if (status === 429) hitRateLimit = true;
+      if (url && book) {
+        if (!book.fallbackCoverUrl) book.fallbackCoverUrl = book.coverUrl;
+        book.coverUrl = url;
+        urls[key] = url;
+        updated = true;
+      }
+    });
+    if (hitRateLimit) break;
   }
-  if (trendingUpdated) renderTopTrendingCarousel();
-  if (waitingUpdated && WAITING_FAMOUS_COVERS[waitingCoverIndex].coverUrl) renderWaitingCoverBox();
+
+  try {
+    localStorage.setItem(COVER_CACHE_KEY, JSON.stringify({ ts: now, urls }));
+  } catch {}
+  if (updated) renderTopTrendingCarousel();
 }
 
-function renderWaitingCoverBox() {
-  const stage = document.querySelector(".visual-stage");
-  if (!stage) return;
-  const item = WAITING_FAMOUS_COVERS[waitingCoverIndex];
-  let box = stage.querySelector(".waiting-cover-box");
-  if (!box) {
-    box = document.createElement("div");
-    box.className = "waiting-cover-box";
-    stage.appendChild(box);
-  }
-  box.setAttribute("role", "img");
-  box.setAttribute("aria-label", `Featured artwork: ${item.title} by ${item.author}`);
-  const imageFitClass = item.imageFit === "contain" ? " waiting-cover-img-contain" : "";
-  const image = item.coverUrl
-    ? `<img class="waiting-cover-img${imageFitClass}" src="${escapeHtml(item.coverUrl)}" data-fallback-src="${escapeHtml(item.fallbackCoverUrl || "")}" alt="${escapeHtml(item.imageAlt || `${item.title} cover`)}" onload="this.classList.add('is-loaded')" onerror="if(this.dataset.fallbackSrc){this.src=this.dataset.fallbackSrc;this.dataset.fallbackSrc=''}else{this.hidden=true}" />`
-    : "";
-  box.innerHTML = `
-    <div class="waiting-cover-fallback" style="background: ${item.bg};">
-      <span class="wc-eyebrow">Featured Book</span>
-      <strong class="wc-title">${escapeHtml(item.title)}</strong>
-      <span class="wc-author">by ${escapeHtml(item.author)}</span>
-    </div>
-    ${image}
-    <div class="waiting-cover-overlay">
-      <div class="waiting-cover-meta">
-        <strong>${escapeHtml(item.title)}</strong>
-        <span>${escapeHtml(item.author)}</span>
-      </div>
-      <span class="waiting-cover-pill">Preparing chapter visual…</span>
-    </div>`;
-}
-
-function startWaitingCoverSlideshow() {
-  renderWaitingCoverBox();
-  if (waitingCoverTimer || window.matchMedia("(prefers-reduced-motion: reduce)").matches) return;
-  waitingCoverTimer = setInterval(() => {
-    waitingCoverIndex = (waitingCoverIndex + 1) % WAITING_FAMOUS_COVERS.length;
-    renderWaitingCoverBox();
-  }, 10000);
-}
-
-function stopWaitingCoverSlideshow() {
-  if (waitingCoverTimer) {
-    clearInterval(waitingCoverTimer);
-    waitingCoverTimer = null;
-  }
-  document.querySelector(".waiting-cover-box")?.remove();
-}
-
-function loadChapterVisuals(ch) {
-  renderProceduralCanvasArt(document.getElementById("procVisualCanvas"), ch, currentMode);
-  const aiSvg = currentMode === "story" ? ch.storySvg : ch.studySvg;
-  const container = document.getElementById("svgVisualContainer");
-  container.innerHTML = aiSvg ? aiSvg : buildChapterSvgOverlay(ch, currentMode);
-  if (aiSvg) {
-    stopWaitingCoverSlideshow();
-    document.getElementById("visualStatusPill").textContent = "✨ AI-Crafted SVG Visual";
-  } else if (ch.aiGenerationFailed) {
-    stopWaitingCoverSlideshow();
-    document.getElementById("visualStatusPill").textContent = "✨ Smart Local Visual";
-  } else {
-    startWaitingCoverSlideshow();
-    document.getElementById("visualStatusPill").textContent = "📚 Waiting for chapter visual";
-  }
-}
-
-function selectCarouselBook(index) {
+async function selectCarouselBook(index) {
   const book = getPersonalizedCatalog()[index];
   if (!book) return;
-  activeBook = normalizeStr(book.title).includes("atomic habits")
-    ? BOOK_LIBRARY["atomic-habits"]
-    : synthesizeBookPackage({
-      ...book,
-      description: `An interactive exploration of ${book.title} by ${book.author} (${book.category}).`
-    });
-  activeChapterIdx = 0;
-  saveBookToUserShelf(activeBook);
+  await activateOrSynthesizeBook({
+    ...book,
+    description: `An interactive exploration of ${book.title} by ${book.author} (${book.category}).`
+  });
+}
+
+async function activateOrSynthesizeBook(meta) {
+  // Check IndexedDB / user shelf first so previously AI-enhanced chapters load in 0ms!
+  const cachedBook = await LuminaDB.getBook(meta.title);
+  if (cachedBook && Array.isArray(cachedBook.chapters) && cachedBook.chapters.length) {
+    window.activeBook = cachedBook;
+  } else if (normalizeStr(meta.title).includes("atomic habits")) {
+    window.activeBook = JSON.parse(JSON.stringify(BOOK_LIBRARY["atomic-habits"]));
+  } else {
+    window.activeBook = synthesizeBookPackage(meta);
+  }
+  window.activeChapterIdx = 0;
+  dirtyTabs.add("summary");
+  dirtyTabs.add("quiz");
+  dirtyTabs.add("notes");
+  saveBookToUserShelf(window.activeBook);
   renderBookWorkspace();
   stopAllAudio();
-  showToast(`📚 Opened "${activeBook.title}"`);
-  if (chapterNeedsAI(activeBook.chapters[0])) generateChapterWithAI(activeBook.chapters[0]);
+  showToast(`📚 Opened "${window.activeBook.title}"`);
+  if (chapterNeedsAI(window.activeBook.chapters[0])) {
+    generateChapterWithAI(window.activeBook.chapters[0]);
+  } else {
+    scheduleNextChapterPrefetch();
+  }
+}
+
+/* ==========================================================================
+   4. VISUAL LOADER BRIDGE
+   ========================================================================== */
+function loadChapterVisuals(ch) {
+  const canvas = document.getElementById("procVisualCanvas");
+  const container = document.getElementById("svgVisualContainer");
+  const pill = document.getElementById("visualStatusPill");
+  if (!canvas || !container || !ch) return;
+
+  renderProceduralCanvasArt(canvas, ch, window.currentMode);
+  const customSvg = window.currentMode === "story" ? ch.storySvg : ch.studySvg;
+  container.innerHTML = customSvg || buildChapterSvgOverlay(ch, window.currentMode);
+  bindVisualNodeInteractions(container, ch);
+
+  const palette = getScenePalette(ch);
+  if (pill) {
+    pill.textContent = window.currentMode === "story"
+      ? `✨ Studio Scene • ${palette.label}`
+      : `📐 Interactive Systems Blueprint`;
+  }
 }
 
 function toggleVisualFrame() {
-  const frame = document.querySelector(".visual-frame"), btn = document.getElementById("toggleVisBtn");
+  const frame = document.getElementById("visualFrame");
+  const btn = document.getElementById("toggleVisBtn");
   if (!frame) return;
   const hidden = frame.classList.toggle("hidden");
   if (btn) btn.textContent = hidden ? "👁️ Show Visual" : "🙈 Hide Visual";
 }
 
+function regenerateVisualScene() {
+  window.visualSeed = Math.floor(Math.random() * 9000) + 100;
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  if (ch) loadChapterVisuals(ch);
+  showToast("🎨 Remixed visual palette & composition!");
+}
+
 /* ==========================================================================
-   4. SEARCH & BOOK UPLOAD
+   5. INTERNET SEARCH & LAZY-LOADED MULTI-CHAPTER BOOK UPLOAD
    ========================================================================== */
-function normalizeStr(s) { return (s || "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim(); }
+function normalizeStr(s) {
+  return (s || "").toLowerCase().replace(/[^a-z0-9\s]/g, "").trim();
+}
+
+function clearSearchInput() {
+  const inp = document.getElementById("searchInput");
+  inp.value = "";
+  document.getElementById("clearSearchBtn")?.classList.add("hidden");
+  inp.focus();
+}
+
+function toggleDiscoveryPanel() {
+  const panel = document.getElementById("discoveryPanel");
+  const btn = document.getElementById("toggleDiscoveryBtn");
+  if (!panel) return;
+  const hidden = panel.classList.toggle("hidden");
+  if (btn) btn.textContent = hidden ? "🔎 Show Search" : "🔎 Library";
+}
 
 function computeMatchCertainty(query, topCandidate) {
   const q = normalizeStr(query), t = normalizeStr(topCandidate.title), a = normalizeStr(topCandidate.author);
   if (!q || !t) return 50;
-  if (t === q || (`${t} ${a}`.includes(q) && q.split(" ").length >= 2)) return 94;
-  if (t.startsWith(q) && q.length >= 8) return 88;
-  const qTokens = q.split(/\s+/).filter(Boolean), tTokens = new Set([...t.split(/\s+/), ...a.split(/\s+/)]);
-  let hits = 0; qTokens.forEach(tok => { if (tTokens.has(tok)) hits++; });
+  if (t === q || (`${t} ${a}`.includes(q) && q.split(" ").length >= 2)) return 95;
+  if (t.startsWith(q) && q.length >= 7) return 89;
+  const qTokens = q.split(/\s+/).filter(Boolean);
+  const tTokens = new Set([...t.split(/\s+/), ...a.split(/\s+/)]);
+  let hits = 0;
+  qTokens.forEach(tok => { if (tTokens.has(tok)) hits++; });
   if (qTokens.length === 1 && q.length <= 10 && t !== q) return 62;
   return Math.min(96, Math.max(48, Math.round((hits / Math.max(1, qTokens.length)) * 85 + (qTokens.length > 2 ? 10 : -5))));
 }
@@ -738,19 +1187,31 @@ async function searchInternetBooks() {
   const query = document.getElementById("searchInput").value.trim();
   if (!query) return;
   const btn = document.getElementById("searchBtn");
-  btn.textContent = "⏳ Searching..."; btn.disabled = true; forceTopCount = null;
+  btn.textContent = "⏳ Searching...";
+  btn.disabled = true;
+  forceTopCount = null;
+
   try {
     const [gbData, olData] = await Promise.all([
       fetch(`https://www.googleapis.com/books/v1/volumes?q=${encodeURIComponent(query)}&maxResults=8`).then(r => r.ok ? r.json() : null).catch(() => null),
       fetch(`https://openlibrary.org/search.json?q=${encodeURIComponent(query)}&limit=8`).then(r => r.ok ? r.json() : null).catch(() => null)
     ]);
+
     const candidates = [], seenTitles = new Set();
     if (gbData?.items) {
       gbData.items.forEach(item => {
         const info = item.volumeInfo || {}, title = info.title || "Untitled Book", key = normalizeStr(title);
         if (!seenTitles.has(key)) {
           seenTitles.add(key);
-          candidates.push({ id: item.id, title, author: info.authors?.[0] || "Unknown Author", year: (info.publishedDate || "2020").slice(0, 4), category: info.categories?.[0] || "Non-Fiction & Literature", description: stripDryMetadata(info.description || ""), coverUrl: getBestGoogleBookCover(info.imageLinks) });
+          candidates.push({
+            id: item.id,
+            title,
+            author: info.authors?.[0] || "Unknown Author",
+            year: (info.publishedDate || "2020").slice(0, 4),
+            category: info.categories?.[0] || "Non-Fiction & Literature",
+            description: stripDryMetadata(info.description || ""),
+            coverUrl: getBestGoogleBookCover(info.imageLinks)
+          });
         }
       });
     }
@@ -759,196 +1220,399 @@ async function searchInternetBooks() {
         const title = doc.title || "Untitled", key = normalizeStr(title);
         if (!seenTitles.has(key) && candidates.length < 8) {
           seenTitles.add(key);
-          candidates.push({ id: doc.key || key, title, author: doc.author_name?.[0] || "Unknown Author", year: String(doc.first_publish_year || "2019"), category: doc.subject?.[0] || "Literature & Knowledge", description: stripDryMetadata(doc.first_sentence ? (Array.isArray(doc.first_sentence) ? doc.first_sentence[0] : doc.first_sentence) : ""), coverUrl: doc.cover_i ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg` : "" });
+          candidates.push({
+            id: doc.key || key,
+            title,
+            author: doc.author_name?.[0] || "Unknown Author",
+            year: String(doc.first_publish_year || "2019"),
+            category: doc.subject?.[0] || "Literature & Knowledge",
+            description: stripDryMetadata(doc.first_sentence ? (Array.isArray(doc.first_sentence) ? doc.first_sentence[0] : doc.first_sentence) : ""),
+            coverUrl: doc.cover_i ? `https://covers.openlibrary.org/b/id/${doc.cover_i}-M.jpg` : ""
+          });
         }
       });
     }
-    if (!candidates.length) candidates.push({ id: "custom-" + Date.now(), title: query, author: "Global Archive", year: "2024", category: "Universal Synthesis", description: `Comprehensive exploration of ${query}.`, coverUrl: "" });
+    if (!candidates.length) {
+      candidates.push({
+        id: "custom-" + Date.now(),
+        title: query,
+        author: "Global Archive",
+        year: "2025",
+        category: "Universal Synthesis",
+        description: `Comprehensive exploration of ${query}.`,
+        coverUrl: ""
+      });
+    }
     lastSearchCandidates = candidates.slice(0, 5);
     lastCertaintyScore = computeMatchCertainty(query, lastSearchCandidates[0]);
     renderSearchResults();
-  } finally { btn.textContent = "🔍 Search Internet"; btn.disabled = false; }
+  } finally {
+    btn.textContent = "🔍 Search Internet";
+    btn.disabled = false;
+  }
 }
 
-function quickSearch(q) { document.getElementById("searchInput").value = q; searchInternetBooks(); }
-function toggleTopCountOverride() { forceTopCount = getEffectiveResultCount() === 3 ? 5 : 3; renderSearchResults(); }
-function getEffectiveResultCount() { return forceTopCount ? forceTopCount : (lastCertaintyScore >= 80 ? 3 : 5); }
+function quickSearch(q) {
+  const inp = document.getElementById("searchInput");
+  inp.value = q;
+  document.getElementById("clearSearchBtn")?.classList.remove("hidden");
+  searchInternetBooks();
+}
+
+function toggleTopCountOverride() {
+  forceTopCount = getEffectiveResultCount() === 3 ? 5 : 3;
+  renderSearchResults();
+}
+
+function getEffectiveResultCount() {
+  return forceTopCount ? forceTopCount : (lastCertaintyScore >= 80 ? 3 : 5);
+}
 
 function renderSearchResults() {
-  const drawer = document.getElementById("searchResultsDrawer"), badge = document.getElementById("certaintyBadge"), grid = document.getElementById("resultsGrid");
+  const drawer = document.getElementById("searchResultsDrawer");
+  const badge = document.getElementById("certaintyBadge");
+  const grid = document.getElementById("resultsGrid");
   drawer.classList.remove("hidden");
   const countToShow = getEffectiveResultCount();
-  badge.className = (lastCertaintyScore >= 80 && countToShow === 3) ? "cert-badge cert-high" : "cert-badge cert-broad";
-  badge.textContent = (lastCertaintyScore >= 80 && countToShow === 3) ? `🎯 High Certainty Match (${lastCertaintyScore}%) — Top 3 Selected` : `🧭 Broad Query (${lastCertaintyScore}% Certainty) — Top ${countToShow} Results`;
+  const isHigh = lastCertaintyScore >= 80 && countToShow === 3;
+  badge.className = isHigh ? "cert-badge cert-high" : "cert-badge cert-broad";
+  badge.textContent = isHigh
+    ? `🎯 High Certainty Match (${lastCertaintyScore}%) — Top 3 Selected`
+    : `🧭 Broad Query (${lastCertaintyScore}% Certainty) — Top ${countToShow} Results`;
+
   grid.innerHTML = lastSearchCandidates.slice(0, countToShow).map((cand, idx) => {
-    const coverHtml = cand.coverUrl ? `<img src="${cand.coverUrl}" class="result-cover" alt="Cover" onerror="this.outerHTML='<div class=\\'result-cover\\'>📘</div>'" />` : `<div class="result-cover">📘</div>`;
-    return `<div class="result-card ${idx === 0 ? 'active' : ''}" onclick="selectSearchedBook(${idx})">${coverHtml}<div class="result-meta"><div class="result-rank">Match #${idx + 1} • ${Math.max(65, lastCertaintyScore - idx * 5)}%</div><div class="result-title">${escapeHtml(cand.title)}</div><div class="result-author">${escapeHtml(cand.author)} (${cand.year})</div><span class="match-pill">${escapeHtml(cand.category.slice(0, 26))}</span></div></div>`;
+    const coverHtml = cand.coverUrl
+      ? `<img src="${escapeHtml(cand.coverUrl)}" loading="lazy" class="result-cover" alt="Cover" onerror="this.outerHTML='<div class=\\'result-cover\\'>📘</div>'" />`
+      : `<div class="result-cover">📘</div>`;
+    return `
+      <div class="result-card ${idx === 0 ? "active" : ""}" onclick="selectSearchedBook(${idx})">
+        ${coverHtml}
+        <div class="result-meta">
+          <div class="result-rank">Match #${idx + 1} • ${Math.max(65, lastCertaintyScore - idx * 5)}%</div>
+          <div class="result-title">${escapeHtml(cand.title)}</div>
+          <div class="result-author">${escapeHtml(cand.author)} (${escapeHtml(cand.year)})</div>
+          <span class="match-pill">${escapeHtml(cand.category.slice(0, 26))}</span>
+        </div>
+      </div>`;
   }).join("");
 }
 
-function selectSearchedBook(idx) {
-  const cand = lastSearchCandidates[idx]; if (!cand) return;
-  activeBook = normalizeStr(cand.title).includes("atomic habits") ? BOOK_LIBRARY["atomic-habits"] : synthesizeBookPackage(cand);
-  activeChapterIdx = 0; saveBookToUserShelf(activeBook); renderBookWorkspace(); stopAllAudio(); showToast(`Loaded "${activeBook.title}"`);
-  if (chapterNeedsAI(activeBook.chapters[0])) generateChapterWithAI(activeBook.chapters[0]);
+async function selectSearchedBook(idx) {
+  const cand = lastSearchCandidates[idx];
+  if (!cand) return;
+  await activateOrSynthesizeBook(cand);
 }
 
 function extractKeyTermsFromText(text) {
   const words = (text || "").match(/\b[A-Z][a-z]{3,}(?:\s+[A-Z][a-z]{3,})?\b/g) || [];
-  const freq = {}, stop = new Set(["Chapter", "Section", "Week", "Topic", "Module", "These", "There", "Their", "Where", "Which", "While", "About", "After", "Before", "Through"]);
+  const freq = {};
+  const stop = new Set(["Chapter", "Section", "Week", "Topic", "Module", "These", "There", "Their", "Where", "Which", "While", "About", "After", "Before", "Through", "First", "Second", "Every", "When", "What", "This", "That"]);
   words.forEach(w => { if (!stop.has(w)) freq[w] = (freq[w] || 0) + 1; });
-  const top = Object.entries(freq).sort((a, b) => b[1] - a[1]).slice(0, 3).map(e => e[0]);
-  while (top.length < 3) top.push(["Core Framework", "Causal Mechanism", "Synthesis Principle"][top.length]);
+  const top = Object.entries(freq).sort((a, b) => b[1] - a[1]).slice(0, 4).map(e => e[0]);
+  const fallbacks = ["Core Framework", "Causal Mechanism", "System Equilibrium", "Applied Mastery"];
+  while (top.length < 3) top.push(fallbacks[top.length]);
   return top;
 }
 
-function splitIntoChapterChunks(text, maxChars = 1200) {
-  const sentences = (text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text]).map(part => part.trim()).filter(Boolean);
+function splitBookIntoSemanticChapters(rawText, maxChars = 1650) {
+  // 1. Try detecting natural Chapter / Part / Markdown headings first
+  const headingRegex = /(?:^|\n)\s*(?:#{1,3}\s+([^\n]{3,80})|((?:CHAPTER|Chapter|PART|Part)\s+(?:\d+|[IVXLCDM]+)(?:[:.\-–—]\s*[^\n]{2,70})?))\s*(?:\n|$)/g;
+  const matches = [...rawText.matchAll(headingRegex)];
+
+  if (matches.length >= 2) {
+    const sections = [];
+    for (let i = 0; i < matches.length; i++) {
+      const start = matches[i].index + matches[i][0].length;
+      const end = i + 1 < matches.length ? matches[i + 1].index : rawText.length;
+      const headingTitle = (matches[i][1] || matches[i][2] || `Chapter ${i + 1}`).trim();
+      const body = stripDryMetadata(rawText.slice(start, end));
+      if (body.length < 140) continue;
+      if (body.length <= maxChars * 1.4) {
+        sections.push({ heading: headingTitle, excerpt: body });
+      } else {
+        const subChunks = splitTextChunks(body, maxChars);
+        subChunks.forEach((sc, sIdx) => {
+          sections.push({
+            heading: subChunks.length > 1 ? `${headingTitle} (Part ${sIdx + 1})` : headingTitle,
+            excerpt: sc
+          });
+        });
+      }
+    }
+    if (sections.length >= 2) return sections.slice(0, 65);
+  }
+
+  // 2. Fallback: Clean sentence-aware chunking
+  const clean = stripDryMetadata(rawText);
+  return splitTextChunks(clean, maxChars).slice(0, 65).map((slice, i) => {
+    const terms = extractKeyTermsFromText(slice);
+    return { heading: `Lesson ${i + 1}: ${terms[0]} & ${terms[1]}`, excerpt: slice };
+  });
+}
+
+function splitTextChunks(text, maxChars = 1650) {
+  const sentences = (text.match(/[^.!?]+[.!?]+|[^.!?]+$/g) || [text]).map(s => s.trim()).filter(Boolean);
   const chunks = [];
   let current = "";
-  const flush = () => {
-    if (current) chunks.push(current);
-    current = "";
-  };
+  const flush = () => { if (current) chunks.push(current); current = ""; };
 
   for (const sentence of sentences) {
     if (sentence.length <= maxChars) {
       if (current && current.length + sentence.length + 1 > maxChars) flush();
       current = current ? `${current} ${sentence}` : sentence;
-      continue;
+    } else {
+      flush();
+      for (const word of sentence.split(/\s+/)) {
+        if (current && current.length + word.length + 1 > maxChars) flush();
+        current = current ? `${current} ${word}` : word;
+      }
+      flush();
     }
-
-    flush();
-    for (const word of sentence.split(/\s+/)) {
-      if (current && current.length + word.length + 1 > maxChars) flush();
-      current = current ? `${current} ${word}` : word;
-    }
-    flush();
   }
   flush();
   return chunks;
 }
 
 function synthesizeBookPackage(meta, rawChapters = null) {
-  const title = meta.title || "Selected Book", author = meta.author || "Distinguished Author", category = meta.category || "Interdisciplinary Mastery";
-  const desc = stripDryMetadata(meta.description) || `An exploration of ${title} by ${author}.`;
+  const title = meta.title || "Selected Book";
+  const author = meta.author || "Distinguished Author";
+  const category = meta.category || "Interdisciplinary Mastery";
+  const desc = stripDryMetadata(meta.description) || `An in-depth exploration of ${title} by ${author}.`;
+
   const chapters = (rawChapters && rawChapters.length > 0) ? rawChapters : [
-    { heading: `The Catalyst & Core Premise of ${title}`, excerpt: desc.slice(0, 420) },
-    { heading: `Hidden Architecture & Forces at Play`, excerpt: `Beneath the surface events of ${title}, ${author} reveals the invisible feedback loops and drivers.` },
-    { heading: `The Crucible: Turning Theory Into Action`, excerpt: `When principles are tested under real-world pressure, only resilient mental models survive.` },
-    { heading: `Synthesis, Legacy & Mastery`, excerpt: `In the culmination of ${title}, individual threads unite into a lasting philosophy.` }
+    { heading: `The Catalyst & Core Premise of ${title}`, excerpt: desc.slice(0, 520) },
+    { heading: `Hidden Architecture & Causal Drivers`, excerpt: `Beneath the surface events of ${title}, ${author} uncovers the structural feedback loops, incentives, and mental models governing ${category}.` },
+    { heading: `The Crucible: Turning Theory Into Practice`, excerpt: `When principles face real-world friction in ${title}, sustainable systems and disciplined execution separate enduring mastery from short-lived effort.` },
+    { heading: `Synthesis, Compounding & Legacy`, excerpt: `In the culmination of ${title}, individual frameworks converge into a cohesive philosophy for long-term clarity in ${category}.` }
   ];
 
   const builtChapters = chapters.map((ch, i) => {
-    const chNum = i + 1, cleanExcerpt = stripDryMetadata(ch.excerpt), cleanHeading = stripDryMetadata(ch.heading) || `Chapter ${chNum}`;
-    const sentences = cleanExcerpt.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length > 20);
-    const lead = sentences[0] || cleanExcerpt.slice(0, 220), next = sentences[1] || `Connecting these ideas reveals the bigger picture of ${title}.`;
+    const chNum = i + 1;
+    const cleanExcerpt = stripDryMetadata(ch.excerpt);
+    const cleanHeading = stripDryMetadata(ch.heading) || `Chapter ${chNum}`;
+    const sentences = cleanExcerpt.split(/(?<=[.!?])\s+/).map(s => s.trim()).filter(s => s.length > 18);
+    const lead = sentences[0] || cleanExcerpt.slice(0, 240);
+    const next = sentences[1] || `Connecting these principles reveals the deeper architecture of ${title}.`;
     const terms = extractKeyTermsFromText(cleanExcerpt);
+    const baseOffset = (chNum * 11 + cleanExcerpt.length) % 19;
+
     return {
-      number: chNum, title: cleanHeading, rawExcerpt: cleanExcerpt, aiEnhanced: false,
-      storyVisualCaption: `Story Scene (Ch. ${chNum}): Visual narrative of ${cleanHeading}.`,
-      studyVisualCaption: `Study Schematic (Ch. ${chNum}): Analytical architecture for ${cleanHeading}.`,
-      storyNarrative: [`Imagine stepping into ${title}, where ${terms[0]} sets this chapter in motion.`, lead, next, `Together, ${terms[0]} and ${terms[1]} illuminate the core lesson.`],
-      studyNarrative: [`Core Thesis (Ch. ${chNum}): Examines ${terms[0]} and ${terms[1]} in ${category}.`, lead, next, `Analytical Takeaway: Focus on how ${terms[0]} drives measurable outcomes.`],
-      storyMoral: `Like an archstone holding a bridge aloft, ${terms[0]} carries the weight of this chapter.`,
-      studyTakeaway: `Master the structural relationship between ${terms[0]} and ${terms[1]}.`,
-      storyCharacters: [`${terms[0]} (Central Idea)`, `${terms[1]} (Catalyst)`],
-      storyNextBridge: `This insight prepares us for the next step in ${title}.`,
-      chapterSummary: `${cleanHeading} explores how ${terms[0]} and ${terms[1]} operate together inside ${title}.`,
-      pointsToRemember: [lead.slice(0, 120), `Focus on the interplay between ${terms[0]} and ${terms[1]}.`, `Apply these principles to concrete real-world examples.`],
-      topicsCovered: terms,
-      definitions: terms.map((term, tIdx) => ({ term, cat: ["Key Concept", "Core Mechanism", "Study Pillar"][tIdx], def: `Central principle from Ch. ${chNum} of ${title} governing ${term}.`, ex: `Applying ${term} in ${cleanHeading}.` })),
-      graphData: { lineLabels: ["P1", "P2", "P3", "P4", "P5", "P6"], primarySeries: [18 + i * 3, 34, 52, 71, 85, 95], secondarySeries: [25, 32, 40, 48, 55, 62], primaryLabel: "Mastery", secondaryLabel: "Baseline", barLabels: ["Depth", "Utility", "Rigor", "Retention"], barValues: [88, 92, 86, 94] },
-      quiz: [{ q: `Which key concept anchors Ch. ${chNum} (${cleanHeading})?`, options: [`${terms[0]} and ${terms[1]}`, `Ignoring systemic loops`, `Memorizing headers`], answer: 0, explanation: `${terms[0]} is the central mechanism discussed in this section.` }]
+      number: chNum,
+      title: cleanHeading,
+      rawExcerpt: cleanExcerpt,
+      aiEnhanced: false,
+      storyVisualCaption: `Studio Scene (Ch. ${chNum}): Visual narrative of ${cleanHeading}.`,
+      studyVisualCaption: `Systems Blueprint (Ch. ${chNum}): ${terms[0]} → ${terms[1]} → ${terms[2] || "Outcome"}.`,
+      storyNarrative: [
+        `Step inside ${title}, where ${terms[0]} sets the narrative of Chapter ${chNum} in motion.`,
+        lead,
+        next,
+        `Through the interplay of ${terms[0]} and ${terms[1]}, the central lesson comes into sharp focus.`
+      ],
+      studyNarrative: [
+        `Core Thesis (Ch. ${chNum}): Analyzes how ${terms[0]} interacts with ${terms[1]} across ${category}.`,
+        lead,
+        next,
+        `Analytical Takeaway: Evaluate how ${terms[0]} governs downstream system behavior and retention.`
+      ],
+      storyMoral: `Like a keystone locking an arch together, ${terms[0]} quietly supports every insight in this lesson.`,
+      studyTakeaway: `Map the causal link between ${terms[0]} and ${terms[1]} to apply this chapter effectively.`,
+      storyCharacters: [`${terms[0]} (Primary Driver)`, `${terms[1]} (Catalyst Mechanism)`],
+      storyNextBridge: i + 1 < chapters.length
+        ? `Next, Lesson ${chNum + 1} builds directly on ${terms[0]} to expand the framework.`
+        : `You have reached the synthesis of ${title}—review the 4-Act Story or test your mastery!`,
+      chapterSummary: `${cleanHeading} examines how ${terms[0]} and ${terms[1]} shape outcomes within ${title}.`,
+      pointsToRemember: [
+        lead.slice(0, 140),
+        `Understand the feedback relationship linking ${terms[0]} and ${terms[1]}.`,
+        `Translate abstract concepts into repeatable daily decisions.`
+      ],
+      topicsCovered: terms.slice(0, 4),
+      definitions: terms.slice(0, 3).map((term, tIdx) => ({
+        term,
+        cat: ["Core Concept", "Mechanism", "Applied Pillar"][tIdx],
+        def: `Key construct in Chapter ${chNum} of ${title} shaping ${cleanHeading}.`,
+        ex: `Observed directly when applying ${term} in ${category.toLowerCase()}.`
+      })),
+      graphData: {
+        chart1Title: `Mastery & Concept Integration (Ch. ${chNum})`,
+        chart2Title: `Analytical Leverage Breakdown`,
+        lineLabels: ["S1", "S2", "S3", "S4", "S5", "S6"],
+        primarySeries: [16 + (baseOffset % 9), 31 + (baseOffset % 8), 49 + (baseOffset % 7), 68 + (baseOffset % 9), 84 + (baseOffset % 6), 95],
+        secondarySeries: [22, 31, 40, 49, 58, 67],
+        primaryLabel: terms[0].slice(0, 18),
+        secondaryLabel: "Passive Baseline",
+        barLabels: [terms[0].slice(0, 18), terms[1].slice(0, 18), "Practical Utility", "Retention"],
+        barValues: [84 + (baseOffset % 12), 79 + ((baseOffset * 3) % 15), 88 - (baseOffset % 9), 91],
+        radarValues: [82 + (baseOffset % 12), 88, 79 + (baseOffset % 14), 86, 90]
+      },
+      quiz: [
+        {
+          q: `Which central concept anchors Chapter ${chNum} (${cleanHeading})?`,
+          options: [`The interaction between ${terms[0]} and ${terms[1]}`, `Disregarding structural feedback loops`, `Relying on isolated memorization`],
+          answer: 0,
+          explanation: `${terms[0]} and ${terms[1]} form the core analytical spine of this section.`
+        },
+        {
+          q: `What is the most effective way to apply the takeaway from "${cleanHeading}"?`,
+          options: [`Wait for external conditions to become effortless`, `Operationalize ${terms[0]} within repeatable daily systems`, `Focus solely on short-term spikes`],
+          answer: 1,
+          explanation: `Translating ${terms[0]} into a repeatable process turns theory into durable capability.`
+        }
+      ]
     };
   });
 
   return {
-    title, author, year: meta.year || "2024", category, coverEmoji: "📚", coverUrl: meta.coverUrl || "",
-    summaryIntro: `The complete overarching story of ${title} by ${author}, woven into a four-act narrative.`,
+    title,
+    author,
+    year: meta.year || "2025",
+    category,
+    coverEmoji: "📚",
+    coverUrl: meta.coverUrl || "",
+    summaryIntro: `The overarching narrative of ${title} by ${author}, distilled into a four-act journey.`,
     storyActs: [
-      { act: "Act I: The Spark", title: `The World Before ${title}`, story: `Our story begins with a puzzle in ${category}. ${desc.slice(0, 200)}` },
-      { act: "Act II: The Hidden Machinery", title: "Unveiling Unseen Patterns", story: `What looked like random chance reveals an intricate web of cause and effect.` },
-      { act: "Act III: The Crucible", title: "Testing Wisdom in Action", story: `Armed with new eyes, the protagonist applies the core principles under pressure.` },
-      { act: "Act IV: The Legacy", title: `Living ${title}`, story: `The journey comes full circle with a timeless compass for ${category}.` }
+      { act: "Act I: The Spark", title: `The Question Behind ${title}`, story: `Our journey begins with an unsolved tension in ${category}. ${desc.slice(0, 220)}` },
+      { act: "Act II: The Hidden Machinery", title: "Seeing Beneath the Surface", story: `What first appeared random reveals an elegant system of cause, incentive, and feedback.` },
+      { act: "Act III: The Crucible", title: "Principles Under Pressure", story: `Tested against real-world friction, clear mental models prove far stronger than guesswork.` },
+      { act: "Act IV: The Legacy", title: `Mastering ${title}`, story: `The synthesis leaves the reader with an enduring compass for ${category}.` }
     ],
     chapters: builtChapters
   };
 }
 
-async function handleBookUpload(event) {
-  const file = event.target.files[0]; if (!file) return;
-  showToast(`Dividing "${file.name}" into chapters...`);
-  const ext = file.name.split(".").pop().toLowerCase();
-  let rawText = "";
-  if (ext === "pdf" && window.pdfjsLib) {
-    pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
-    const pdf = await pdfjsLib.getDocument({ data: await file.arrayBuffer() }).promise;
-    for (let p = 1; p <= Math.min(pdf.numPages, 30); p++) {
-      const page = await pdf.getPage(p), content = await page.getTextContent();
-      const pageStr = content.items.map(it => it.str).join(" ");
-      if (!/table of contents|all rights reserved|isbn/i.test(pageStr.slice(0, 220))) rawText += pageStr + "\n\n";
-    }
-  } else rawText = await file.text();
-
-  const cleanText = stripDryMetadata(rawText), cleanTitle = file.name.replace(/\.[^/.]+$/, "").replace(/[-_]/g, " ");
-  const extractedChapters = splitIntoChapterChunks(cleanText).map((slice, i) => {
-    const terms = extractKeyTermsFromText(slice);
-    return { heading: `Lesson ${i + 1}: ${terms[0]} & ${terms[1]}`, excerpt: slice };
+let pdfJsLoadPromise = null;
+function ensurePdfJsLoaded() {
+  if (window.pdfjsLib) return Promise.resolve(window.pdfjsLib);
+  if (pdfJsLoadPromise) return pdfJsLoadPromise;
+  pdfJsLoadPromise = new Promise((resolve, reject) => {
+    const script = document.createElement("script");
+    script.src = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js";
+    script.onload = () => {
+      window.pdfjsLib.GlobalWorkerOptions.workerSrc = "https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.worker.min.js";
+      resolve(window.pdfjsLib);
+    };
+    script.onerror = () => reject(new Error("Could not load PDF parser."));
+    document.head.appendChild(script);
   });
-  activeBook = synthesizeBookPackage({ title: cleanTitle, author: "Uploaded Book Edition", year: new Date().getFullYear().toString(), category: `Uploaded (${ext.toUpperCase()})`, description: cleanText.slice(0, 320) }, extractedChapters);
-  activeChapterIdx = 0; saveBookToUserShelf(activeBook); renderBookWorkspace(); stopAllAudio(); generateChapterWithAI(activeBook.chapters[0]);
+  return pdfJsLoadPromise;
+}
+
+async function handleBookUpload(event) {
+  const file = event?.target?.files?.[0] || event?.dataTransfer?.files?.[0];
+  if (!file) return;
+  const progWrap = document.getElementById("uploadProgressWrap");
+  const progBar = document.getElementById("uploadProgressBar");
+  const progLbl = document.getElementById("uploadProgressLabel");
+  progWrap?.classList.remove("hidden");
+  if (progBar) progBar.style.width = "10%";
+  if (progLbl) progLbl.textContent = `Opening "${file.name}"...`;
+
+  try {
+    const ext = file.name.split(".").pop().toLowerCase();
+    let rawText = "";
+
+    if (ext === "pdf") {
+      if (progLbl) progLbl.textContent = "Loading PDF engine...";
+      const pdfjs = await ensurePdfJsLoaded();
+      const pdf = await pdfjs.getDocument({ data: await file.arrayBuffer() }).promise;
+      const maxPages = Math.min(pdf.numPages, 150);
+      for (let p = 1; p <= maxPages; p++) {
+        const page = await pdf.getPage(p);
+        const content = await page.getTextContent();
+        const pageStr = content.items.map(it => it.str).join(" ");
+        if (!/^(?:table of contents|contents|copyright|all rights reserved)/i.test(pageStr.trim().slice(0, 120))) {
+          rawText += pageStr + "\n\n";
+        }
+        if (p % 5 === 0 || p === maxPages) {
+          const pct = Math.round((p / maxPages) * 85) + 10;
+          if (progBar) progBar.style.width = `${pct}%`;
+          if (progLbl) progLbl.textContent = `Extracted ${p}/${maxPages} pages...`;
+          await new Promise(r => setTimeout(r, 0)); // Keep UI 60fps responsive
+        }
+      }
+    } else if (ext === "json") {
+      const parsed = JSON.parse(await file.text());
+      if (parsed.title && Array.isArray(parsed.chapters)) {
+        window.activeBook = parsed;
+        window.activeChapterIdx = 0;
+        saveBookToUserShelf(window.activeBook);
+        renderBookWorkspace();
+        showToast(`📚 Imported "${parsed.title}"!`);
+        return;
+      }
+      rawText = JSON.stringify(parsed);
+    } else {
+      rawText = await file.text();
+    }
+
+    if (progBar) progBar.style.width = "96%";
+    if (progLbl) progLbl.textContent = "Structuring chapters...";
+    const cleanTitle = file.name.replace(/\.[^/.]+$/, "").replace(/[-_]+/g, " ").trim();
+    const extractedChapters = splitBookIntoSemanticChapters(rawText);
+
+    window.activeBook = synthesizeBookPackage({
+      title: cleanTitle,
+      author: "Personal Uploaded Edition",
+      year: String(new Date().getFullYear()),
+      category: `Uploaded Book (${ext.toUpperCase()})`,
+      description: stripDryMetadata(rawText).slice(0, 360)
+    }, extractedChapters);
+
+    window.activeChapterIdx = 0;
+    dirtyTabs.add("summary");
+    dirtyTabs.add("quiz");
+    dirtyTabs.add("notes");
+    saveBookToUserShelf(window.activeBook);
+    renderBookWorkspace();
+    stopAllAudio();
+    showToast(`📂 Ready! Divided "${cleanTitle}" into ${extractedChapters.length} lessons.`);
+    generateChapterWithAI(window.activeBook.chapters[0]);
+  } catch (err) {
+    showToast(`⚠️ Upload failed: ${err.message}`);
+  } finally {
+    setTimeout(() => progWrap?.classList.add("hidden"), 900);
+    if (event?.target && "value" in event.target) event.target.value = "";
+  }
 }
 
 /* ==========================================================================
-   5. GRAPHS, WORKSPACE, PROGRESS, QUIZ & AUDIO
+   6. WORKSPACE, LAZY TABS, FLASHCARDS, QUIZ, NOTES & AUDIO
    ========================================================================== */
-function drawStudyGraphs(chapter) {
-  const g = chapter.graphData; if (!g) return;
-  const dpr = window.devicePixelRatio || 1;
-  const c1 = document.getElementById("studyChart1");
-  if (c1) {
-    const w = c1.parentElement.clientWidth || 380, h = 230; c1.width = w * dpr; c1.height = h * dpr;
-    const ctx = c1.getContext("2d"); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
-    const padL = 36, padR = 18, padT = 30, padB = 34, plotW = w - padL - padR, plotH = h - padT - padB;
-    const accent = currentMode === "study" ? "#06b6d4" : "#f59e0b";
-    ctx.strokeStyle = "rgba(255,255,255,0.08)"; ctx.lineWidth = 1;
-    for (let i = 0; i <= 4; i++) { const y = padT + (plotH * i) / 4; ctx.beginPath(); ctx.moveTo(padL, y); ctx.lineTo(w - padR, y); ctx.stroke(); ctx.fillStyle = "#64748b"; ctx.font = "10px sans-serif"; ctx.textAlign = "right"; ctx.fillText(`${100 - i * 25}%`, padL - 6, y + 3); }
-    ctx.strokeStyle = "#94a3b8"; ctx.setLineDash([5, 4]); ctx.lineWidth = 2; ctx.beginPath();
-    g.secondarySeries.forEach((val, idx) => { const x = padL + (plotW * idx) / (g.secondarySeries.length - 1), y = padT + plotH - (val / 100) * plotH; if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-    ctx.stroke(); ctx.setLineDash([]);
-    ctx.strokeStyle = accent; ctx.lineWidth = 3; ctx.beginPath();
-    g.primarySeries.forEach((val, idx) => { const x = padL + (plotW * idx) / (g.primarySeries.length - 1), y = padT + plotH - (val / 100) * plotH; if (idx === 0) ctx.moveTo(x, y); else ctx.lineTo(x, y); });
-    ctx.stroke();
-    g.lineLabels.forEach((lbl, idx) => { const x = padL + (plotW * idx) / (g.lineLabels.length - 1), y = padT + plotH - (g.primarySeries[idx] / 100) * plotH; ctx.fillStyle = accent; ctx.beginPath(); ctx.arc(x, y, 4, 0, Math.PI * 2); ctx.fill(); ctx.fillStyle = "#94a3b8"; ctx.font = "10.5px sans-serif"; ctx.textAlign = "center"; ctx.fillText(lbl, x, h - 10); });
-    ctx.font = "10.5px sans-serif"; ctx.textAlign = "left"; ctx.fillStyle = accent; ctx.fillText(`● ${g.primaryLabel || "Primary"}`, padL, 14); ctx.fillStyle = "#94a3b8"; ctx.fillText(`--- ${g.secondaryLabel || "Baseline"}`, padL + 135, 14);
-  }
-  const c2 = document.getElementById("studyChart2");
-  if (c2) {
-    const w = c2.parentElement.clientWidth || 380, h = 230; c2.width = w * dpr; c2.height = h * dpr;
-    const ctx = c2.getContext("2d"); ctx.scale(dpr, dpr); ctx.clearRect(0, 0, w, h);
-    const rowH = (h - 20) / g.barLabels.length;
-    g.barLabels.forEach((lbl, idx) => {
-      const val = g.barValues[idx], y = 14 + idx * rowH;
-      ctx.fillStyle = "#e2e8f0"; ctx.font = "12px sans-serif"; ctx.textAlign = "left"; ctx.fillText(`${lbl} (${val}%)`, 10, y + 14);
-      ctx.fillStyle = "rgba(255,255,255,0.08)"; ctx.fillRect(10, y + 21, w - 24, 12);
-      const grad = ctx.createLinearGradient(10, 0, w - 24, 0);
-      if (currentMode === "study") { grad.addColorStop(0, "#06b6d4"); grad.addColorStop(1, "#3b82f6"); } else { grad.addColorStop(0, "#f59e0b"); grad.addColorStop(1, "#ec4899"); }
-      ctx.fillStyle = grad; ctx.fillRect(10, y + 21, ((w - 24) * val) / 100, 12);
-    });
-  }
+function applyFontSizeClass() {
+  document.body.classList.remove("font-compact", "font-large");
+  if (fontSizeIdx === 0) document.body.classList.add("font-compact");
+  if (fontSizeIdx === 2) document.body.classList.add("font-large");
+  const btn = document.getElementById("fontSizeBtn");
+  if (btn) btn.textContent = ["Aa-", "Aa", "Aa+"][fontSizeIdx] || "Aa";
+}
+
+function cycleFontSize() {
+  fontSizeIdx = (fontSizeIdx + 1) % 3;
+  localStorage.setItem("luminaread_font_idx", String(fontSizeIdx));
+  applyFontSizeClass();
+  showToast(`🔤 Text size: ${["Compact", "Standard", "Large"][fontSizeIdx]}`);
 }
 
 function setAppMode(mode) {
-  currentMode = mode;
+  window.currentMode = mode;
   document.body.classList.toggle("mode-study", mode === "study");
   document.getElementById("btnStoryMode").classList.toggle("active", mode === "story");
   document.getElementById("btnStudyMode").classList.toggle("active", mode === "study");
   document.getElementById("brandIcon").textContent = mode === "story" ? "📖" : "📐";
-  document.getElementById("modeSubtitle").textContent = mode === "story" ? "Story Mode • Narrative Immersion & Visual Storytelling" : "Study Mode • Cheat Sheets, Definitions, Quizzes & Graphs";
-  document.getElementById("audioModeLabel").textContent = mode === "story" ? "Warm Storyteller Voice + Cinematic Pad" : "Crisp Academic Voice + 40Hz Study Focus Tune";
+  document.getElementById("modeSubtitle").textContent = mode === "story"
+    ? "Story Mode • Narrative Immersion & Studio Visuals"
+    : "Study Mode • Systems Blueprints, Flashcards, Quizzes & Analytics";
+  document.getElementById("audioModeLabel").textContent = mode === "story"
+    ? "Warm Storyteller Voice + Cinematic Pad"
+    : "Crisp Academic Voice + 40Hz Gamma Focus";
   renderChapterContent();
   if (isSpeaking) startAmbientSoundscape();
+}
+
+function toggleStoryStudyDrawer() {
+  storyDrawerOpen = !storyDrawerOpen;
+  renderChapterContent();
 }
 
 function switchStageTab(tab) {
@@ -958,164 +1622,447 @@ function switchStageTab(tab) {
     document.getElementById("view" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("hidden", tab !== t);
   });
   if (tab === "lesson") renderChapterContent();
-  if (tab === "summary") renderBookStorySummary();
-  if (tab === "quiz") renderChapterQuiz();
-  if (tab === "notes") renderNotesTab();
+  if (tab === "summary") { renderBookStorySummary(); dirtyTabs.delete("summary"); }
+  if (tab === "quiz") { renderChapterQuiz(); dirtyTabs.delete("quiz"); }
+  if (tab === "notes") { renderNotesTab(); dirtyTabs.delete("notes"); }
 }
 
 function toggleChapterComplete(idx) {
-  const key = `${activeBook.title}-ch-${idx + 1}`;
-  if (completedChapters.has(key)) completedChapters.delete(key); else completedChapters.add(key);
+  const key = `${normalizeStr(window.activeBook.title)}-ch-${idx + 1}`;
+  if (completedChapters.has(key)) completedChapters.delete(key);
+  else completedChapters.add(key);
+  persistProgressState();
   renderBookWorkspace();
 }
 
-function renderBookWorkspace() {
-  document.getElementById("activeBookTitle").textContent = activeBook.title;
-  document.getElementById("activeBookAuthor").textContent = `by ${activeBook.author}`;
-  document.getElementById("activeBookCategory").textContent = `${activeBook.category} • ${activeBook.year}`;
-  const coverEl = document.getElementById("activeBookCover");
-  coverEl.innerHTML = activeBook.coverUrl ? `<img src="${activeBook.coverUrl}" style="width:100%;height:100%;object-fit:cover;border-radius:9px;" onerror="this.parentElement.textContent='📘'" />` : (activeBook.coverEmoji || "📘");
+function getChapterUserMasteryPct(ch, chIdx) {
+  const bookSlug = normalizeStr(window.activeBook.title);
+  const isDone = completedChapters.has(`${bookSlug}-ch-${chIdx + 1}`) ? 1 : 0;
+  const defs = ch.definitions || [];
+  const defDone = defs.length
+    ? defs.filter(d => masteredDefs.has(`${window.activeBook.title}-${ch.number}-${d.term}`)).length / defs.length
+    : 0;
+  const qKey = `${bookSlug}-ch-${ch.number}`;
+  const qMap = quizAnswersState[qKey] || {};
+  const qList = ch.quiz || [];
+  let qCorrect = 0;
+  qList.forEach((q, i) => { if (qMap[i] === q.answer) qCorrect++; });
+  const qRatio = qList.length ? qCorrect / qList.length : 0;
+  return Math.max(12, Math.round((isDone * 35 + defDone * 35 + qRatio * 30)));
+}
 
-  const totalCh = activeBook.chapters.length;
-  const doneCh = activeBook.chapters.filter((_, i) => completedChapters.has(`${activeBook.title}-ch-${i + 1}`)).length;
+function renderChapterListOnly() {
+  const filterVal = (document.getElementById("chapterFilterInput")?.value || "").trim().toLowerCase();
+  const bookSlug = normalizeStr(window.activeBook.title);
+  const listEl = document.getElementById("chapterList");
+  if (!listEl) return;
+
+  const html = window.activeBook.chapters.map((ch, idx) => {
+    if (filterVal && !`${ch.number} ${ch.title}`.toLowerCase().includes(filterVal)) return "";
+    const isDone = completedChapters.has(`${bookSlug}-ch-${idx + 1}`);
+    const aiDot = ch.aiEnhanced ? `<span class="ch-ai-dot" title="AI-Enhanced">✦</span>` : "";
+    return `
+      <button class="chapter-item ${idx === window.activeChapterIdx ? "active" : ""}" type="button" onclick="selectChapter(${idx})">
+        <div style="display:flex;align-items:center;gap:0.55rem;min-width:0;">
+          <span class="ch-badge">${ch.number}</span>
+          <span style="line-height:1.28;overflow:hidden;text-overflow:ellipsis;">${aiDot}${escapeHtml(ch.title)}</span>
+        </div>
+        <span>${isDone ? "✅" : ""}</span>
+      </button>`;
+  }).join("");
+
+  listEl.innerHTML = html || `<div style="font-size:0.78rem;color:var(--text-muted);padding:0.4rem;">No matching chapters.</div>`;
+}
+
+function renderBookWorkspace() {
+  const book = window.activeBook;
+  document.getElementById("activeBookTitle").textContent = book.title;
+  document.getElementById("activeBookAuthor").textContent = `by ${book.author}`;
+  document.getElementById("activeBookCategory").textContent = `${book.category} • ${book.year}`;
+  const coverEl = document.getElementById("activeBookCover");
+  coverEl.innerHTML = book.coverUrl
+    ? `<img src="${escapeHtml(book.coverUrl)}" style="width:100%;height:100%;object-fit:cover;border-radius:9px;" onerror="this.parentElement.textContent='📘'" />`
+    : (book.coverEmoji || "📘");
+
+  const bookSlug = normalizeStr(book.title);
+  const totalCh = book.chapters.length;
+  const doneCh = book.chapters.filter((_, i) => completedChapters.has(`${bookSlug}-ch-${i + 1}`)).length;
   document.getElementById("bookProgressText").textContent = `${doneCh}/${totalCh} Completed`;
   document.getElementById("bookProgressFill").style.width = `${Math.round((doneCh / Math.max(1, totalCh)) * 100)}%`;
-  document.getElementById("chapterCountLabel").textContent = `${totalCh} Lessons`;
+  document.getElementById("chapterCountLabel").textContent = `${totalCh} ${totalCh === 1 ? "Lesson" : "Lessons"}`;
+  document.getElementById("chapterFilterWrap")?.classList.toggle("hidden", totalCh < 5);
 
-  document.getElementById("chapterList").innerHTML = activeBook.chapters.map((ch, idx) => {
-    const isDone = completedChapters.has(`${activeBook.title}-ch-${idx + 1}`);
-    return `<button class="chapter-item ${idx === activeChapterIdx ? 'active' : ''}" onclick="selectChapter(${idx})"><div style="display:flex;align-items:center;gap:0.6rem;"><span class="ch-badge">${ch.number}</span><span style="line-height: 1.3;">${escapeHtml(ch.title)}</span></div><span>${isDone ? '✅' : ''}</span></button>`;
-  }).join("");
-  renderChapterContent(); renderBookStorySummary(); renderChapterQuiz(); renderNotesTab();
+  renderChapterListOnly();
+  updateTabBadges();
+
+  // Only render the active visible tab immediately for maximum UI responsiveness
+  if (activeStageTab === "lesson") renderChapterContent();
+  else if (activeStageTab === "summary") renderBookStorySummary();
+  else if (activeStageTab === "quiz") renderChapterQuiz();
+  else if (activeStageTab === "notes") renderNotesTab();
+}
+
+function updateTabBadges() {
+  const notesCount = getSavedNotes().length;
+  const notesBadge = document.getElementById("notesTabBadge");
+  if (notesBadge) notesBadge.textContent = String(notesCount);
+
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  const quizBadge = document.getElementById("quizTabBadge");
+  if (quizBadge && ch) {
+    const qKey = `${normalizeStr(window.activeBook.title)}-ch-${ch.number}`;
+    const ans = quizAnswersState[qKey] || {};
+    const total = (ch.quiz || []).length;
+    const answered = Object.keys(ans).length;
+    if (answered > 0 && total > 0) {
+      let correct = 0;
+      (ch.quiz || []).forEach((q, idx) => { if (ans[idx] === q.answer) correct++; });
+      quizBadge.textContent = `${correct}/${total}`;
+    } else {
+      quizBadge.textContent = total ? `${total}Q` : "";
+    }
+  }
 }
 
 function selectChapter(idx) {
-  activeChapterIdx = idx; switchStageTab("lesson"); renderBookWorkspace(); stopAllAudio();
-  const ch = activeBook.chapters[idx];
-  if (ch && chapterNeedsAI(ch)) generateChapterWithAI(ch);
+  if (idx < 0 || idx >= window.activeBook.chapters.length) return;
+  window.activeChapterIdx = idx;
+  document.getElementById("chapterLensOutput")?.classList.add("hidden");
+  dirtyTabs.add("quiz");
+  switchStageTab("lesson");
+  renderBookWorkspace();
+  stopAllAudio();
+
+  const ch = window.activeBook.chapters[idx];
+  if (ch && chapterNeedsAI(ch)) {
+    generateChapterWithAI(ch);
+  } else {
+    scheduleNextChapterPrefetch();
+  }
 }
 
-function regenerateVisualScene() { visualSeed = Math.floor(Math.random() * 9000) + 100; renderChapterContent(); }
-
 function renderChapterContent() {
-  const ch = activeBook.chapters[activeChapterIdx] || activeBook.chapters[0]; if (!ch) return;
-  const isStory = currentMode === "story";
+  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  if (!ch) return;
+  const isStory = window.currentMode === "story";
+  const bookSlug = normalizeStr(window.activeBook.title);
+
   document.getElementById("lessonEyebrow").textContent = `CHAPTER ${ch.number} • ${isStory ? "STORY IMMERSION MODE" : "STUDY & ANALYTICAL MODE"}`;
   document.getElementById("lessonTitle").textContent = ch.title;
-  const isDone = completedChapters.has(`${activeBook.title}-ch-${activeChapterIdx + 1}`);
+
+  const isDone = completedChapters.has(`${bookSlug}-ch-${window.activeChapterIdx + 1}`);
   document.getElementById("completeChBtn").textContent = isDone ? "✅ Completed" : "☑️ Mark Complete";
+
+  const sentences = isStory ? (ch.storyNarrative || []) : (ch.studyNarrative || []);
+  const wordCount = sentences.join(" ").split(/\s+/).filter(Boolean).length;
+  const readMins = Math.max(1, Math.round(wordCount / 130));
+  const readPill = document.getElementById("readTimePill");
+  if (readPill) readPill.textContent = `⏱ ~${readMins} min • ${wordCount} words`;
 
   loadChapterVisuals(ch);
   document.getElementById("visualCaption").textContent = isStory ? ch.storyVisualCaption : ch.studyVisualCaption;
 
-  const sentences = isStory ? ch.storyNarrative : ch.studyNarrative;
   document.getElementById("lessonNarrativeBox").innerHTML = sentences.map((s, idx) => `
     <span class="sent-wrap">
-      <span class="sent" id="sent-${idx}" onclick="speakFromSentence(${idx})">${escapeHtml(s)}</span>
-      <button class="btn btn-sm" style="padding:0.08rem 0.38rem;font-size:0.68rem;margin:0 4px 0 1px;opacity:0.65;" title="Save to Notes" onclick="saveSentenceNote(${idx})">📌</button>
-    </span>`).join("");
+      <span class="sent" id="sent-${idx}" onclick="speakFromSentence(${idx})" title="Click to narrate from here">${escapeHtml(s)}</span>
+      <button type="button" class="pin-sent-btn" title="Pin sentence to Knowledge Vault" onclick="saveSentenceNote(${idx})">📌</button>
+    </span>`).join(" ");
 
   document.getElementById("calloutHeading").textContent = isStory ? "✨ Core Story Moral & Metaphor" : "📐 Key Analytical Takeaway & Mental Model";
   document.getElementById("calloutBody").textContent = isStory ? ch.storyMoral : ch.studyTakeaway;
 
-  // Toggle Mode-Specific Enrichment Blocks
   document.getElementById("storyEnrichmentBlock").classList.toggle("hidden", !isStory);
   document.getElementById("studyEnrichmentBlock").classList.toggle("hidden", isStory);
 
   if (isStory) {
-    document.getElementById("storyCharactersList").innerHTML = (ch.storyCharacters || ["Central Theme"]).map(c => `<li>${escapeHtml(c)}</li>`).join("");
-    document.getElementById("storyNextBridgeText").textContent = ch.storyNextBridge || "Continue to the next chapter to see how this insight evolves.";
+    document.getElementById("storyCharactersList").innerHTML = (ch.storyCharacters || ["Central Archetype"]).map(c => `<li>${escapeHtml(c)}</li>`).join("");
+    document.getElementById("storyNextBridgeText").textContent = ch.storyNextBridge || "Continue to the next lesson to see how this insight unfolds.";
+    const peekBtn = document.getElementById("peekAnalyticsBtn");
+    if (peekBtn) {
+      peekBtn.textContent = storyDrawerOpen
+        ? "🙈 Hide Flashcards & Analytics"
+        : "📊 Show Flashcards & Analytics Below";
+    }
   } else {
     document.getElementById("studyChapterSummary").textContent = ch.chapterSummary || ch.studyTakeaway;
     document.getElementById("studyTopicsPills").innerHTML = (ch.topicsCovered || ["Core Concept"]).map(t => `<span class="topic-pill">${escapeHtml(t)}</span>`).join("");
-    document.getElementById("studyPointsList").innerHTML = (ch.pointsToRemember || ch.studyNarrative).map(p => `<li>${escapeHtml(p)}</li>`).join("");
+    document.getElementById("studyPointsList").innerHTML = (ch.pointsToRemember || ch.studyNarrative || []).map(p => `<li>${escapeHtml(p)}</li>`).join("");
   }
 
-  const defs = ch.definitions || [];
-  document.getElementById("definitionsGrid").innerHTML = defs.map((d) => {
-    const key = `${activeBook.title}-${ch.number}-${d.term}`, isMastered = masteredDefs.has(key);
-    return `<div class="def-card ${isMastered ? 'mastered' : ''}" onclick="this.querySelector('.def-answer').classList.toggle('hidden')"><div><div class="def-term"><span>${escapeHtml(d.term)}</span><span class="match-pill">${escapeHtml(d.cat)}</span></div><div class="def-answer"><div class="def-body">${escapeHtml(d.def)}</div><div class="def-ex">Example: ${escapeHtml(d.ex)}</div></div></div><div style="margin-top:0.65rem;display:flex;justify-content:space-between;align-items:center;"><span style="font-size:0.7rem;color:var(--text-muted);">Click to flip</span><button class="btn btn-sm" onclick="event.stopPropagation();toggleMastered('${escapeHtml(key)}')">${isMastered ? '✅ Mastered' : 'Mark Mastered'}</button></div></div>`;
-  }).join("");
-  updateMasteryProgress(defs, ch.number);
-  setTimeout(() => drawStudyGraphs(ch), 60);
+  // Keep Story Mode clean & immersive unless reader opens drawer; always visible in Study Mode
+  const showExtras = !isStory || storyDrawerOpen;
+  const extrasEl = document.getElementById("studyExtrasSection");
+  extrasEl.classList.toggle("hidden", !showExtras);
+
+  if (showExtras) {
+    const defs = ch.definitions || [];
+    document.getElementById("definitionsGrid").innerHTML = defs.map((d, dIdx) => {
+      const key = `${window.activeBook.title}-${ch.number}-${d.term}`;
+      const isMastered = masteredDefs.has(key);
+      return `
+        <div class="def-card ${isMastered ? "mastered" : ""}" onclick="flipFlashcard(this)">
+          <div>
+            <div class="def-term">
+              <span>${escapeHtml(d.term)}</span>
+              <span class="match-pill">${escapeHtml(d.cat)}</span>
+            </div>
+            <div class="def-front-prompt hidden">Tap to reveal definition &amp; example</div>
+            <div class="def-answer">
+              <div class="def-body">${escapeHtml(d.def)}</div>
+              <div class="def-ex">Example: ${escapeHtml(d.ex)}</div>
+            </div>
+          </div>
+          <div class="def-footer">
+            <span style="font-size:0.69rem;color:var(--text-muted);">Click card to test recall</span>
+            <button type="button" class="btn btn-xs" onclick="event.stopPropagation();toggleMastered(${dIdx})">${isMastered ? "✅ Mastered" : "Mark Mastered"}</button>
+          </div>
+        </div>`;
+    }).join("");
+    updateMasteryProgress(defs, ch.number);
+
+    const masteryPct = getChapterUserMasteryPct(ch, window.activeChapterIdx);
+    requestAnimationFrame(() => drawStudyGraphs(ch, masteryPct));
+  }
+
+  // Footer Chapter Navigation
+  const total = window.activeBook.chapters.length;
+  const prevBtn = document.getElementById("prevChapterBtn");
+  const nextBtn = document.getElementById("nextChapterBtn");
+  const posLbl = document.getElementById("chapterPosLabel");
+  if (prevBtn) prevBtn.disabled = window.activeChapterIdx <= 0;
+  if (nextBtn) nextBtn.disabled = window.activeChapterIdx >= total - 1;
+  if (posLbl) posLbl.textContent = `Lesson ${window.activeChapterIdx + 1} of ${total}`;
+
   document.getElementById("audioTrackName").textContent = `Ch. ${ch.number}: ${ch.title}`;
 }
 
-function toggleMastered(key) { if (masteredDefs.has(key)) masteredDefs.delete(key); else masteredDefs.add(key); renderChapterContent(); }
+function flipFlashcard(cardEl) {
+  cardEl.classList.toggle("flipped");
+  cardEl.querySelector(".def-answer")?.classList.toggle("hidden");
+  cardEl.querySelector(".def-front-prompt")?.classList.toggle("hidden");
+}
+
+function toggleMastered(defIdx) {
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  const d = ch?.definitions?.[defIdx];
+  if (!d) return;
+  const key = `${window.activeBook.title}-${ch.number}-${d.term}`;
+  if (masteredDefs.has(key)) masteredDefs.delete(key);
+  else masteredDefs.add(key);
+  persistProgressState();
+  renderChapterContent();
+}
+
 function updateMasteryProgress(defs, chNum) {
-  const total = Math.max(1, defs.length), done = defs.filter(d => masteredDefs.has(`${activeBook.title}-${chNum}-${d.term}`)).length;
-  document.getElementById("masteryText").textContent = `${done}/${total} Mastered`;
+  const total = Math.max(1, defs.length);
+  const done = defs.filter(d => masteredDefs.has(`${window.activeBook.title}-${chNum}-${d.term}`)).length;
+  document.getElementById("masteryText").textContent = `${done}/${defs.length} Mastered`;
   document.getElementById("masteryFill").style.width = `${Math.round((done / total) * 100)}%`;
 }
 
 function renderBookStorySummary() {
-  document.getElementById("summaryBookTitle").textContent = `The Story of ${activeBook.title}`;
-  document.getElementById("summaryIntroText").textContent = activeBook.summaryIntro;
-  document.getElementById("storySummaryActs").innerHTML = (activeBook.storyActs || []).map((act, idx) => `
+  document.getElementById("summaryBookTitle").textContent = `The Story of ${window.activeBook.title}`;
+  document.getElementById("summaryIntroText").textContent = window.activeBook.summaryIntro;
+  const acts = window.activeBook.storyActs || [];
+  document.getElementById("storySummaryActs").innerHTML = acts.map((act, idx) => `
     <div class="act-card">
       <div class="act-thumb"><canvas id="actCanvas-${idx}"></canvas></div>
-      <div><div class="eyebrow">${escapeHtml(act.act)}</div><h3 style="font-family:var(--font-heading);font-size:1.2rem;margin:0.2rem 0 0.45rem;">${escapeHtml(act.title)}</h3><p style="font-size:0.94rem;color:var(--text-secondary);">${escapeHtml(act.story)}</p></div>
+      <div>
+        <div class="eyebrow">${escapeHtml(act.act)}</div>
+        <h3 style="font-family:var(--font-heading);font-size:1.18rem;margin:0.18rem 0 0.45rem;">${escapeHtml(act.title)}</h3>
+        <p style="font-size:0.93rem;color:var(--text-secondary);">${escapeHtml(act.story)}</p>
+      </div>
     </div>`).join("");
-  (activeBook.storyActs || []).forEach((_, idx) => renderProceduralCanvasArt(document.getElementById(`actCanvas-${idx}`), { number: idx + 1 }, "story", idx * 45));
+  requestAnimationFrame(() => {
+    acts.forEach((_, idx) => {
+      renderProceduralCanvasArt(document.getElementById(`actCanvas-${idx}`), { number: idx + 1, title: acts[idx].title }, "story", idx * 47);
+    });
+  });
 }
 
 function renderChapterQuiz() {
-  const ch = activeBook.chapters[activeChapterIdx] || activeBook.chapters[0];
-  document.getElementById("quizContainer").innerHTML = (ch.quiz || []).map((qItem, qIdx) => `
-    <div class="quiz-item">
-      <div style="font-weight:700;margin-bottom:0.6rem;">Q${qIdx + 1}: ${escapeHtml(qItem.q)}</div>
-      ${qItem.options.map((opt, oIdx) => `<button class="quiz-opt" onclick="checkQuizAnswer(this, ${oIdx === qItem.answer}, '${escapeHtml(qItem.explanation || "Great job!")}')">${escapeHtml(opt)}</button>`).join("")}
-      <div class="quiz-exp hidden"></div>
-    </div>`).join("");
+  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  if (!ch) return;
+  const qList = ch.quiz || [];
+  const qKey = `${normalizeStr(window.activeBook.title)}-ch-${ch.number}`;
+  const savedAns = quizAnswersState[qKey] || {};
+  const letters = ["A", "B", "C", "D"];
+
+  let correctCount = 0;
+  const answeredCount = Object.keys(savedAns).length;
+  qList.forEach((q, idx) => { if (savedAns[idx] === q.answer) correctCount++; });
+
+  const bannerEl = document.getElementById("quizScoreBanner");
+  if (bannerEl) {
+    const pct = qList.length ? Math.round((correctCount / qList.length) * 100) : 0;
+    bannerEl.innerHTML = answeredCount === 0
+      ? `<span>🎯 Select an option below to test active recall (${qList.length} questions)</span><span class="match-pill">Unanswered</span>`
+      : `<span>🏆 Score: <strong>${correctCount}/${qList.length}</strong> (${pct}% Mastery)</span><span class="match-pill">${answeredCount}/${qList.length} Answered</span>`;
+  }
+
+  document.getElementById("quizContainer").innerHTML = qList.map((qItem, qIdx) => {
+    const chosen = savedAns[qIdx];
+    const hasAnswered = typeof chosen === "number";
+    const isRight = chosen === qItem.answer;
+    return `
+      <div class="quiz-item">
+        <div style="font-weight:700;margin-bottom:0.55rem;">Q${qIdx + 1}. ${escapeHtml(qItem.q)}</div>
+        ${qItem.options.map((opt, oIdx) => {
+          let cls = "quiz-opt";
+          if (hasAnswered) {
+            if (oIdx === qItem.answer) cls += " correct";
+            else if (oIdx === chosen) cls += " wrong";
+          }
+          return `
+            <button type="button" class="${cls}" onclick="checkQuizAnswer(${qIdx}, ${oIdx})">
+              <span class="quiz-opt-letter">${letters[oIdx] || oIdx + 1}</span>
+              <span>${escapeHtml(opt)}</span>
+            </button>`;
+        }).join("")}
+        <div class="quiz-exp ${hasAnswered ? "" : "hidden"}">
+          ${hasAnswered ? (isRight ? "✅ Correct! " : "❌ Not quite. ") + escapeHtml(qItem.explanation || "") : ""}
+        </div>
+      </div>`;
+  }).join("");
 }
 
-function checkQuizAnswer(btn, isCorrect, explanation) {
-  const parent = btn.parentElement;
-  parent.querySelectorAll(".quiz-opt").forEach(b => b.classList.remove("correct", "wrong"));
-  btn.classList.add(isCorrect ? "correct" : "wrong");
-  const expEl = parent.querySelector(".quiz-exp");
-  if (expEl) { expEl.textContent = (isCorrect ? "✅ Correct! " : "❌ Not quite. ") + explanation; expEl.classList.remove("hidden"); }
+function checkQuizAnswer(qIdx, chosenIdx) {
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  if (!ch) return;
+  const qKey = `${normalizeStr(window.activeBook.title)}-ch-${ch.number}`;
+  if (!quizAnswersState[qKey]) quizAnswersState[qKey] = {};
+  quizAnswersState[qKey][qIdx] = chosenIdx;
+  persistProgressState();
+  renderChapterQuiz();
+  updateTabBadges();
 }
 
-function getNotesKey() { return `luminaread_notes_${normalizeStr(activeBook.title)}`; }
-function getSavedNotes() { try { return JSON.parse(localStorage.getItem(getNotesKey()) || "[]"); } catch { return []; } }
-function saveNotesList(arr) { localStorage.setItem(getNotesKey(), JSON.stringify(arr)); }
+function resetChapterQuiz() {
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  if (!ch) return;
+  const qKey = `${normalizeStr(window.activeBook.title)}-ch-${ch.number}`;
+  delete quizAnswersState[qKey];
+  persistProgressState();
+  renderChapterQuiz();
+  updateTabBadges();
+  showToast("🔄 Quiz answers reset!");
+}
+
+/* ==========================================================================
+   NOTES / PERSONAL KNOWLEDGE VAULT
+   ========================================================================== */
+function getNotesKey() {
+  return `luminaread_notes_${normalizeStr(window.activeBook.title)}`;
+}
+function getSavedNotes() {
+  return loadJsonStorage(getNotesKey(), []);
+}
+function saveNotesList(arr) {
+  localStorage.setItem(getNotesKey(), JSON.stringify(arr));
+  updateTabBadges();
+}
 
 function saveSentenceNote(idx) {
-  const ch = activeBook.chapters[activeChapterIdx], text = (currentMode === "story" ? ch.storyNarrative : ch.studyNarrative)[idx];
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  const text = (window.currentMode === "story" ? ch.storyNarrative : ch.studyNarrative)?.[idx];
   if (!text) return;
-  const notes = getSavedNotes(); notes.unshift({ ch: `Ch. ${ch.number}`, text, date: new Date().toLocaleTimeString() });
-  saveNotesList(notes); renderNotesTab(); showToast("📌 Highlight saved to Study Notes!");
+  const notes = getSavedNotes();
+  notes.unshift({ ch: `Ch. ${ch.number}`, text, date: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+  saveNotesList(notes);
+  if (activeStageTab === "notes") renderNotesTab();
+  showToast("📌 Highlight saved to Knowledge Vault!");
 }
 
 function addCustomNote() {
-  const inp = document.getElementById("customNoteInput"), text = inp.value.trim(); if (!text) return;
-  const ch = activeBook.chapters[activeChapterIdx], notes = getSavedNotes();
-  notes.unshift({ ch: `Ch. ${ch.number}`, text, date: new Date().toLocaleTimeString() });
-  saveNotesList(notes); inp.value = ""; renderNotesTab();
+  const inp = document.getElementById("customNoteInput");
+  const text = inp.value.trim();
+  if (!text) return;
+  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  const notes = getSavedNotes();
+  notes.unshift({ ch: `Ch. ${ch.number}`, text, date: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+  saveNotesList(notes);
+  inp.value = "";
+  renderNotesTab();
 }
 
-function deleteNote(idx) { const notes = getSavedNotes(); notes.splice(idx, 1); saveNotesList(notes); renderNotesTab(); }
+function deleteNote(idx) {
+  const notes = getSavedNotes();
+  notes.splice(idx, 1);
+  saveNotesList(notes);
+  renderNotesTab();
+}
+
+function exportNotesOnly() {
+  const notes = getSavedNotes();
+  if (!notes.length) { showToast("No notes saved yet for this book."); return; }
+  const formatted = notes.map(n => `[${n.ch}] ${n.text}`).join("\n");
+  navigator.clipboard?.writeText(formatted);
+  showToast("📋 Copied all study notes to clipboard!");
+}
 
 function renderNotesTab() {
-  const container = document.getElementById("notesListContainer"); if (!container) return;
+  const container = document.getElementById("notesListContainer");
+  if (!container) return;
+  const query = (document.getElementById("notesSearchInput")?.value || "").trim().toLowerCase();
   const notes = getSavedNotes();
-  container.innerHTML = !notes.length
-    ? `<p style="color:var(--text-muted);font-size:0.9rem;">No notes yet. Click 📌 next to any sentence, click "Auto-Generate Notes" in Study Mode, or write your own note above.</p>`
-    : notes.map((n, i) => `<div class="note-item"><div><span class="match-pill" style="margin-bottom:0.35rem;">${escapeHtml(n.ch)} • ${escapeHtml(n.date)}</span><div style="font-size:0.92rem;">${escapeHtml(n.text)}</div></div><button class="btn btn-sm" onclick="deleteNote(${i})">🗑️</button></div>`).join("");
+  const filtered = notes
+    .map((n, originalIdx) => ({ ...n, originalIdx }))
+    .filter(n => !query || `${n.ch} ${n.text}`.toLowerCase().includes(query));
+
+  container.innerHTML = !filtered.length
+    ? `<p style="color:var(--text-muted);font-size:0.88rem;padding:0.5rem 0;">${notes.length ? "No notes match your filter." : "No notes yet. Click 📌 next to any sentence, save key points in Study Mode, or write a takeaway above."}</p>`
+    : filtered.map((n) => `
+      <div class="note-item">
+        <div>
+          <span class="match-pill" style="margin-bottom:0.35rem;">${escapeHtml(n.ch)} • ${escapeHtml(n.date)}</span>
+          <div style="font-size:0.91rem;">${escapeHtml(n.text)}</div>
+        </div>
+        <button type="button" class="btn btn-sm" onclick="deleteNote(${n.originalIdx})" title="Delete note">🗑️</button>
+      </div>`).join("");
 }
 
-function initAudioContext() { if (!audioCtx) { const AudioContext = window.AudioContext || window.webkitAudioContext; audioCtx = new AudioContext(); } if (audioCtx.state === "suspended") audioCtx.resume(); }
+/* ==========================================================================
+   WEB AUDIO AMBIENT SOUNDSCAPE & SPEECH NARRATION
+   ========================================================================== */
+function initAudioContext() {
+  if (!audioCtx) {
+    const AC = window.AudioContext || window.webkitAudioContext;
+    audioCtx = new AC();
+  }
+  if (audioCtx.state === "suspended") audioCtx.resume();
+}
+
 function startAmbientSoundscape() {
   stopAmbientSoundscape();
-  const tuneChoice = document.getElementById("bgTuneSelect").value; if (tuneChoice === "off") return;
+  const tuneChoice = document.getElementById("bgTuneSelect").value;
+  if (tuneChoice === "off") return;
   initAudioContext();
-  const effectiveTune = tuneChoice === "auto" ? (currentMode === "story" ? "story_pad" : "study_binaural") : tuneChoice;
-  ambientGain = audioCtx.createGain(); ambientGain.gain.setValueAtTime(0.03, audioCtx.currentTime); ambientGain.connect(audioCtx.destination);
-  const freqs = effectiveTune === "story_pad" ? [130.81, 196.00, 329.63] : effectiveTune === "study_binaural" ? [200, 240] : [174.61, 220.00, 261.63, 329.63];
-  freqs.forEach(freq => { const osc = audioCtx.createOscillator(); osc.type = effectiveTune === "study_lofi" ? "triangle" : "sine"; osc.frequency.setValueAtTime(freq, audioCtx.currentTime); osc.connect(ambientGain); osc.start(); ambientNodes.push(osc); });
+  const effectiveTune = tuneChoice === "auto"
+    ? (window.currentMode === "story" ? "story_pad" : "study_binaural")
+    : tuneChoice;
+  ambientGain = audioCtx.createGain();
+  ambientGain.gain.setValueAtTime(0.026, audioCtx.currentTime);
+  ambientGain.connect(audioCtx.destination);
+  const freqs = effectiveTune === "story_pad"
+    ? [130.81, 196.00, 329.63]
+    : effectiveTune === "study_binaural"
+      ? [200, 240]
+      : [174.61, 220.00, 261.63, 329.63];
+  freqs.forEach(freq => {
+    const osc = audioCtx.createOscillator();
+    osc.type = effectiveTune === "study_lofi" ? "triangle" : "sine";
+    osc.frequency.setValueAtTime(freq, audioCtx.currentTime);
+    osc.connect(ambientGain);
+    osc.start();
+    ambientNodes.push(osc);
+  });
 }
-function stopAmbientSoundscape() { ambientNodes.forEach(n => { try { n.stop(); n.disconnect(); } catch (e) {} }); ambientNodes = []; }
+
+function stopAmbientSoundscape() {
+  ambientNodes.forEach(n => { try { n.stop(); n.disconnect(); } catch {} });
+  ambientNodes = [];
+}
+
 function changeAmbientTune() { if (isSpeaking) startAmbientSoundscape(); }
 function changeNarratorVoice(uri) { selectedVoiceURI = uri; if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); } }
 function updateSpeechRate(val) { speechRate = parseFloat(val) || 1.0; if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); } }
@@ -1125,20 +2072,26 @@ function speakFromSentence(startIndex) {
   if (!("speechSynthesis" in window)) return;
   window.speechSynthesis.cancel();
   if (!availableVoices.length) loadAvailableVoices();
-  const ch = activeBook.chapters[activeChapterIdx] || activeBook.chapters[0];
-  const sentences = currentMode === "story" ? ch.storyNarrative : ch.studyNarrative;
-  isSpeaking = true; updateAudioUiState(true); startAmbientSoundscape();
+  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  const sentences = window.currentMode === "story" ? ch.storyNarrative : ch.studyNarrative;
+  isSpeaking = true;
+  updateAudioUiState(true);
+  startAmbientSoundscape();
   let idx = startIndex;
+
   function speakNext() {
     if (!isSpeaking || idx >= sentences.length) { stopAllAudio(); return; }
     document.querySelectorAll(".sent").forEach(el => el.classList.remove("speaking"));
     const activeSpan = document.getElementById(`sent-${idx}`);
-    if (activeSpan) { activeSpan.classList.add("speaking"); activeSpan.scrollIntoView({ behavior: "smooth", block: "nearest" }); }
+    if (activeSpan) {
+      activeSpan.classList.add("speaking");
+      activeSpan.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    }
     const utter = new SpeechSynthesisUtterance(prepareSpeechText(sentences[idx]));
     const chosenVoice = availableVoices.find(v => v.voiceURI === selectedVoiceURI);
     if (chosenVoice) utter.voice = chosenVoice;
-    utter.rate = speechRate * (currentMode === "story" ? 0.96 : 1.03);
-    utter.pitch = currentMode === "story" ? 0.98 : 1.02;
+    utter.rate = speechRate * (window.currentMode === "story" ? 0.97 : 1.03);
+    utter.pitch = window.currentMode === "story" ? 0.98 : 1.01;
     utter.onend = () => { idx++; speakNext(); };
     utter.onerror = () => stopAllAudio();
     window.speechSynthesis.speak(utter);
@@ -1150,97 +2103,163 @@ function speakFullBookStory() {
   if (!("speechSynthesis" in window)) return;
   window.speechSynthesis.cancel();
   if (!availableVoices.length) loadAvailableVoices();
-  isSpeaking = true; updateAudioUiState(true); startAmbientSoundscape();
-  const rawScript = [activeBook.summaryIntro, ...(activeBook.storyActs || []).map(a => `${a.act}. ${a.title}. ${a.story}`)].join(". ");
+  isSpeaking = true;
+  updateAudioUiState(true);
+  startAmbientSoundscape();
+  const rawScript = [
+    window.activeBook.summaryIntro,
+    ...(window.activeBook.storyActs || []).map(a => `${a.act}. ${a.title}. ${a.story}`)
+  ].join(". ");
   const utter = new SpeechSynthesisUtterance(prepareSpeechText(rawScript));
   const chosenVoice = availableVoices.find(v => v.voiceURI === selectedVoiceURI);
   if (chosenVoice) utter.voice = chosenVoice;
-  utter.rate = speechRate * 0.97; utter.onend = () => stopAllAudio();
+  utter.rate = speechRate * 0.97;
+  utter.onend = () => stopAllAudio();
   window.speechSynthesis.speak(utter);
 }
 
-function stopAllAudio() { isSpeaking = false; if ("speechSynthesis" in window) window.speechSynthesis.cancel(); stopAmbientSoundscape(); document.querySelectorAll(".sent").forEach(el => el.classList.remove("speaking")); updateAudioUiState(false); }
-function updateAudioUiState(playing) { document.getElementById("dockPlayBtn").textContent = playing ? "⏸" : "▶"; document.getElementById("heroSpeakBtn").textContent = playing ? "⏸ Pause Audio" : "🔊 Listen to Lesson"; document.getElementById("eqVisualizer").classList.toggle("active", playing); }
+function stopAllAudio() {
+  isSpeaking = false;
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
+  stopAmbientSoundscape();
+  document.querySelectorAll(".sent").forEach(el => el.classList.remove("speaking"));
+  updateAudioUiState(false);
+}
+
+function updateAudioUiState(playing) {
+  document.getElementById("dockPlayBtn").textContent = playing ? "⏸" : "▶";
+  document.getElementById("heroSpeakBtn").textContent = playing ? "⏸ Pause" : "🔊 Listen";
+  document.getElementById("eqVisualizer").classList.toggle("active", playing);
+}
+
+/* ==========================================================================
+   POMODORO & EXPORT
+   ========================================================================== */
+function updatePomodoroDisplay() {
+  const el = document.getElementById("pomoDisplay");
+  if (el) {
+    el.textContent = `${String(Math.floor(pomoSeconds / 60)).padStart(2, "0")}:${String(pomoSeconds % 60).padStart(2, "0")}`;
+  }
+}
 
 function togglePomodoro() {
   const btn = document.getElementById("pomoBtn");
-  if (pomoInterval) { clearInterval(pomoInterval); pomoInterval = null; btn.textContent = "Start"; }
-  else {
+  if (pomoInterval) {
+    clearInterval(pomoInterval);
+    pomoInterval = null;
+    btn.textContent = "Start";
+  } else {
     btn.textContent = "Pause";
     pomoInterval = setInterval(() => {
-      if (pomoSeconds > 0) { pomoSeconds--; document.getElementById("pomoDisplay").textContent = `${String(Math.floor(pomoSeconds / 60)).padStart(2, "0")}:${String(pomoSeconds % 60).padStart(2, "0")}`; }
-      else { clearInterval(pomoInterval); pomoInterval = null; pomoSeconds = 25 * 60; btn.textContent = "Start"; }
+      if (pomoSeconds > 0) {
+        pomoSeconds--;
+        updatePomodoroDisplay();
+      } else {
+        clearInterval(pomoInterval);
+        pomoInterval = null;
+        pomoSeconds = 25 * 60;
+        updatePomodoroDisplay();
+        btn.textContent = "Start";
+        showToast("🍅 25-Minute Focus Session Complete! Take a 5-min breather.");
+      }
     }, 1000);
   }
 }
 
-function exportBookGuide() {
-  let md = `# ${activeBook.title} — Dual-Mode Story & Study Companion\n**Author:** ${activeBook.author} | **Category:** ${activeBook.category}\n\n`;
-  md += `## Full Book Summary (As a Story)\n${activeBook.summaryIntro}\n\n`;
-  (activeBook.storyActs || []).forEach(a => { md += `### ${a.act}: ${a.title}\n${a.story}\n\n`; });
-  md += `---\n## Chapters\n\n`;
-  activeBook.chapters.forEach(c => {
-    md += `### Chapter ${c.number}: ${c.title}\n**Summary:** ${c.chapterSummary || ""}\n\n#### Story Mode\n${c.storyNarrative.join(" ")}\n\n#### Points to Remember\n- ${(c.pointsToRemember || []).join("\n- ")}\n\n#### Key Definitions\n${(c.definitions || []).map(d => `- **${d.term}**: ${d.def}`).join("\n")}\n\n`;
-  });
-  const notes = getSavedNotes();
-  if (notes.length) md += `---\n## Personal Study Notes\n${notes.map(n => `- [${n.ch}] ${n.text}`).join("\n")}\n`;
-  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" }), a = document.createElement("a");
-  a.href = URL.createObjectURL(blob); a.download = `${activeBook.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-guide.md`; a.click();
-  showToast("📥 Exported Complete Guide!");
+function resetPomodoro() {
+  if (pomoInterval) { clearInterval(pomoInterval); pomoInterval = null; }
+  pomoSeconds = 25 * 60;
+  updatePomodoroDisplay();
+  const btn = document.getElementById("pomoBtn");
+  if (btn) btn.textContent = "Start";
 }
 
-function showToast(msg) { const el = document.getElementById("toast"); el.textContent = msg; el.classList.remove("hidden"); clearTimeout(window._toastTimer); window._toastTimer = setTimeout(() => el.classList.add("hidden"), 2800); }
-function escapeHtml(str) { return String(str || "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;"); }
-
-window.addEventListener("DOMContentLoaded", () => {
-  loadAvailableVoices(); const _savedShelf = getUserBookshelf(); const _lastTitle = localStorage.getItem(ACTIVE_BOOK_KEY); const _found = _savedShelf.find(b => b.title === _lastTitle) || _savedShelf[0]; if (_found) activeBook = _found; renderTopTrendingCarousel(); renderBookWorkspace(); renderUserBookshelf(); const initialChapter = activeBook.chapters[activeChapterIdx]; if (initialChapter && chapterNeedsAI(initialChapter)) generateChapterWithAI(initialChapter); loadGoogleBookCovers();
-  window.addEventListener("resize", () => { const ch = activeBook.chapters[activeChapterIdx]; if (ch) { drawStudyGraphs(ch); renderProceduralCanvasArt(document.getElementById("procVisualCanvas"), ch, currentMode); } });
-  window.addEventListener("keydown", (e) => {
-    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement.tagName)) return;
-    if (e.code === "Space") { e.preventDefault(); toggleSpeechPlayback(); }
-    if (e.key === "ArrowRight" && activeChapterIdx < activeBook.chapters.length - 1) selectChapter(activeChapterIdx + 1);
-    if (e.key === "ArrowLeft" && activeChapterIdx > 0) selectChapter(activeChapterIdx - 1);
-    if (e.key.toLowerCase() === "m") setAppMode(currentMode === "story" ? "study" : "story");
+function exportBookGuide() {
+  const book = window.activeBook;
+  let md = `# ${book.title} — LuminaRead AI Story & Study Guide\n**Author:** ${book.author} | **Category:** ${book.category} | **Year:** ${book.year}\n\n`;
+  md += `## Complete 4-Act Book Story\n${book.summaryIntro}\n\n`;
+  (book.storyActs || []).forEach(a => { md += `### ${a.act}: ${a.title}\n${a.story}\n\n`; });
+  md += `---\n## Chapters & Study Synthesis\n\n`;
+  book.chapters.forEach(c => {
+    md += `### Chapter ${c.number}: ${c.title}\n`;
+    md += `**Executive Summary:** ${c.chapterSummary || c.studyTakeaway || ""}\n\n`;
+    md += `#### Story Narrative\n${(c.storyNarrative || []).join(" ")}\n\n`;
+    md += `#### Analytical Narrative\n${(c.studyNarrative || []).join(" ")}\n\n`;
+    md += `#### High-Yield Points\n- ${(c.pointsToRemember || []).join("\n- ")}\n\n`;
+    md += `#### Flashcards & Key Definitions\n${(c.definitions || []).map(d => `- **${d.term}** (*${d.cat}*): ${d.def} — _Example: ${d.ex}_`).join("\n")}\n\n`;
   });
-});
-
+  const notes = getSavedNotes();
+  if (notes.length) {
+    md += `---\n## Personal Knowledge Vault Notes\n${notes.map(n => `- **[${n.ch}]** ${n.text}`).join("\n")}\n`;
+  }
+  const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `${book.title.toLowerCase().replace(/[^a-z0-9]+/g, "-")}-study-guide.md`;
+  a.click();
+  URL.revokeObjectURL(a.href);
+  showToast("📥 Exported Complete Markdown Study Guide!");
+}
 
 /* ==========================================================================
-   6. PRIVATE PER-USER BOOKSHELF (PERSISTS ON REFRESH, ISOLATED PER USER)
+   7. PRIVATE PER-USER BOOKSHELF (Slim Index + IndexedDB Deep Storage)
    ========================================================================== */
-const SHELF_KEY = "luminaread_user_bookshelf_v1";
-const ACTIVE_BOOK_KEY = "luminaread_active_book_title_v1";
-
 function getUserBookshelf() {
-  try { return JSON.parse(localStorage.getItem(SHELF_KEY) || "[]"); } catch { return []; }
+  return loadJsonStorage(SHELF_KEY, []);
+}
+
+function buildSlimShelfEntry(bookObj) {
+  // Keep localStorage lightweight even for 60-chapter books; full chapters live in IndexedDB
+  return {
+    title: bookObj.title,
+    author: bookObj.author,
+    year: bookObj.year,
+    category: bookObj.category,
+    coverEmoji: bookObj.coverEmoji,
+    coverUrl: bookObj.coverUrl,
+    summaryIntro: bookObj.summaryIntro,
+    storyActs: bookObj.storyActs,
+    chapters: (bookObj.chapters || []).slice(0, 12)
+  };
 }
 
 function saveBookToUserShelf(bookObj) {
   if (!bookObj || !bookObj.title) return;
+  LuminaDB.putBook(bookObj);
+
   const shelf = getUserBookshelf();
+  const slim = buildSlimShelfEntry(bookObj);
   const idx = shelf.findIndex(b => normalizeStr(b.title) === normalizeStr(bookObj.title));
-  if (idx >= 0) shelf[idx] = bookObj;
-  else shelf.unshift(bookObj);
+  if (idx >= 0) shelf[idx] = slim;
+  else shelf.unshift(slim);
+
   try {
-    localStorage.setItem(SHELF_KEY, JSON.stringify(shelf.slice(0, 15)));
+    localStorage.setItem(SHELF_KEY, JSON.stringify(shelf.slice(0, 20)));
     localStorage.setItem(ACTIVE_BOOK_KEY, bookObj.title);
   } catch (e) {
-    console.warn("Storage quota reached", e);
+    console.warn("LocalStorage quota full; book safely persisted in IndexedDB.", e);
   }
   renderUserBookshelf();
   renderTopTrendingCarousel();
 }
 
-function loadBookFromUserShelf(idx) {
+async function loadBookFromUserShelf(idx) {
   const shelf = getUserBookshelf();
-  if (!shelf[idx]) return;
-  activeBook = shelf[idx];
-  activeChapterIdx = 0;
-  localStorage.setItem(ACTIVE_BOOK_KEY, activeBook.title);
+  const item = shelf[idx];
+  if (!item) return;
+  const fullFromDb = await LuminaDB.getBook(item.title);
+  window.activeBook = fullFromDb || item;
+  window.activeChapterIdx = 0;
+  localStorage.setItem(ACTIVE_BOOK_KEY, window.activeBook.title);
   renderBookWorkspace();
   stopAllAudio();
   renderTopTrendingCarousel();
-  showToast(`📖 Opened "${activeBook.title}"`);
+  showToast(`📖 Opened "${window.activeBook.title}"`);
+  if (chapterNeedsAI(window.activeBook.chapters[0])) {
+    generateChapterWithAI(window.activeBook.chapters[0]);
+  } else {
+    scheduleNextChapterPrefetch();
+  }
 }
 
 function deleteBookFromUserShelf(idx, event) {
@@ -1248,32 +2267,119 @@ function deleteBookFromUserShelf(idx, event) {
   const shelf = getUserBookshelf();
   const removed = shelf.splice(idx, 1)[0];
   localStorage.setItem(SHELF_KEY, JSON.stringify(shelf));
-  if (removed && normalizeStr(activeBook.title) === normalizeStr(removed.title)) {
-    activeBook = shelf[0] || BOOK_LIBRARY["atomic-habits"];
-    activeChapterIdx = 0;
-    localStorage.setItem(ACTIVE_BOOK_KEY, activeBook.title);
+  if (removed?.title) LuminaDB.deleteBook(removed.title);
+
+  if (removed && normalizeStr(window.activeBook.title) === normalizeStr(removed.title)) {
+    window.activeBook = shelf[0] || BOOK_LIBRARY["atomic-habits"];
+    window.activeChapterIdx = 0;
+    localStorage.setItem(ACTIVE_BOOK_KEY, window.activeBook.title);
     renderBookWorkspace();
   } else {
     renderUserBookshelf();
   }
   renderTopTrendingCarousel();
-  showToast(`🗑️ Removed "${removed?.title || 'Book'}" from your private shelf`);
+  showToast(`🗑️ Removed "${removed?.title || "Book"}" from shelf`);
 }
 
 function renderUserBookshelf() {
   const container = document.getElementById("userBookshelfList");
+  const countBadge = document.getElementById("shelfCountBadge");
   if (!container) return;
   const shelf = getUserBookshelf();
+  if (countBadge) countBadge.textContent = String(shelf.length);
+
   if (!shelf.length) {
     container.innerHTML = `<div style="font-size:0.75rem;color:var(--text-muted);padding:0.35rem 0;">Books you search or upload are saved privately here.</div>`;
     return;
   }
   container.innerHTML = shelf.map((b, idx) => {
-    const isAct = normalizeStr(b.title) === normalizeStr(activeBook.title);
+    const isAct = normalizeStr(b.title) === normalizeStr(window.activeBook.title);
     return `
-      <div class="chapter-item ${isAct ? 'active' : ''}" onclick="loadBookFromUserShelf(${idx})" style="padding:0.45rem 0.65rem;">
-        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;font-size:0.8rem;">📘 ${escapeHtml(b.title)}</span>
-        <button class="btn btn-sm" style="padding:0.12rem 0.4rem;font-size:0.7rem;" onclick="deleteBookFromUserShelf(${idx}, event)" title="Delete from my bookshelf">🗑️</button>
+      <div class="chapter-item ${isAct ? "active" : ""}" onclick="loadBookFromUserShelf(${idx})" style="padding:0.44rem 0.65rem;">
+        <span style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis;flex:1;font-size:0.79rem;">📘 ${escapeHtml(b.title)}</span>
+        <button type="button" class="btn btn-xs" onclick="deleteBookFromUserShelf(${idx}, event)" title="Remove from private shelf">🗑️</button>
       </div>`;
   }).join("");
 }
+
+/* ==========================================================================
+   INITIALIZATION, DRAG-AND-DROP & KEYBOARD SHORTCUTS
+   ========================================================================== */
+window.addEventListener("DOMContentLoaded", async () => {
+  applyFontSizeClass();
+  updateUsageTrackerUi();
+  loadAvailableVoices();
+
+  // Search clear button visibility
+  const searchInp = document.getElementById("searchInput");
+  searchInp?.addEventListener("input", () => {
+    document.getElementById("clearSearchBtn")?.classList.toggle("hidden", !searchInp.value);
+  });
+
+  // Drag & drop book upload support
+  const dropZone = document.getElementById("uploadDropZone");
+  if (dropZone) {
+    ["dragenter", "dragover"].forEach(evt => {
+      dropZone.addEventListener(evt, (e) => { e.preventDefault(); dropZone.classList.add("drag-over"); });
+    });
+    ["dragleave", "drop"].forEach(evt => {
+      dropZone.addEventListener(evt, (e) => { e.preventDefault(); dropZone.classList.remove("drag-over"); });
+    });
+    dropZone.addEventListener("drop", (e) => {
+      if (e.dataTransfer?.files?.length) handleBookUpload(e);
+    });
+  }
+
+  // Restore last active book from IndexedDB / localStorage
+  const savedShelf = getUserBookshelf();
+  const lastTitle = localStorage.getItem(ACTIVE_BOOK_KEY);
+  if (lastTitle) {
+    const dbBook = await LuminaDB.getBook(lastTitle);
+    const fallbackShelfBook = savedShelf.find(b => b.title === lastTitle);
+    if (dbBook) window.activeBook = dbBook;
+    else if (fallbackShelfBook) window.activeBook = fallbackShelfBook;
+  } else if (savedShelf[0]) {
+    const dbBook = await LuminaDB.getBook(savedShelf[0].title);
+    window.activeBook = dbBook || savedShelf[0];
+  }
+
+  renderTopTrendingCarousel();
+  renderBookWorkspace();
+  renderUserBookshelf();
+
+  const initialChapter = window.activeBook.chapters[window.activeChapterIdx];
+  if (initialChapter && chapterNeedsAI(initialChapter)) {
+    generateChapterWithAI(initialChapter);
+  } else {
+    scheduleNextChapterPrefetch();
+  }
+
+  loadGoogleBookCovers();
+
+  // Debounced rAF resize redraw for High-DPI canvases
+  let resizeRaf = null;
+  window.addEventListener("resize", () => {
+    if (resizeRaf) cancelAnimationFrame(resizeRaf);
+    resizeRaf = requestAnimationFrame(() => {
+      const ch = window.activeBook.chapters[window.activeChapterIdx];
+      if (!ch) return;
+      renderProceduralCanvasArt(document.getElementById("procVisualCanvas"), ch, window.currentMode);
+      if (window.currentMode === "study" || storyDrawerOpen) {
+        drawStudyGraphs(ch, getChapterUserMasteryPct(ch, window.activeChapterIdx));
+      }
+    });
+  });
+
+  window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      closeAiModal();
+      closeVisualLightbox();
+      return;
+    }
+    if (["INPUT", "TEXTAREA", "SELECT"].includes(document.activeElement?.tagName)) return;
+    if (e.code === "Space") { e.preventDefault(); toggleSpeechPlayback(); }
+    if (e.key === "ArrowRight" && window.activeChapterIdx < window.activeBook.chapters.length - 1) selectChapter(window.activeChapterIdx + 1);
+    if (e.key === "ArrowLeft" && window.activeChapterIdx > 0) selectChapter(window.activeChapterIdx - 1);
+    if (e.key.toLowerCase() === "m") setAppMode(window.currentMode === "story" ? "study" : "story");
+  });
+});

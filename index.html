@@ -3,68 +3,90 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>LuminaRead AI — Dual-Mode Story & Study Book Companion</title>
+  <title>LuminaRead AI — Fast Dual-Mode Story &amp; Study Companion</title>
   <link rel="manifest" href="manifest.json" />
+  <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23f59e0b'/><text x='32' y='44' font-size='34' text-anchor='middle'>📖</text></svg>" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
-  <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <header class="navbar">
     <div class="brand">
-      <div class="brand-icon" id="brandIcon">📖</div>
+      <div class="brand-icon" id="brandIcon" aria-hidden="true">📖</div>
       <div>
-        <span class="brand-title">LuminaRead AI</span>
-        <span class="brand-sub" id="modeSubtitle">Story Mode • Narrative Immersion & Visual Storytelling</span>
+        <div class="brand-title-row">
+          <span class="brand-title">LuminaRead AI</span>
+          <span class="speed-pill" id="engineSpeedBadge" title="Fast Gemini Flash-Lite Engine ($0 Free Tier)">⚡ Flash-Lite • $0</span>
+        </div>
+        <span class="brand-sub" id="modeSubtitle">Story Mode • Narrative Immersion &amp; Studio Visuals</span>
       </div>
     </div>
-    <div class="mode-switcher">
-      <button class="mode-btn active" id="btnStoryMode" onclick="setAppMode('story')">✨ Story Mode</button>
-      <button class="mode-btn" id="btnStudyMode" onclick="setAppMode('study')">📐 Study Mode</button>
+
+    <div class="mode-switcher" role="tablist" aria-label="Reading mode">
+      <button class="mode-btn active" id="btnStoryMode" type="button" onclick="setAppMode('story')" title="Shortcut: M">✨ Story Mode</button>
+      <button class="mode-btn" id="btnStudyMode" type="button" onclick="setAppMode('study')" title="Shortcut: M">📐 Study Mode</button>
     </div>
+
     <div class="nav-right">
-      <button class="btn" onclick="openAiModal()">🤖 AI Engine</button>
-      <div class="pomodoro-pill" title="Focus Timer">
-        <span>⏱️</span><span id="pomoDisplay">25:00</span>
-        <button class="btn btn-sm" onclick="togglePomodoro()" id="pomoBtn">Start</button>
+      <button class="btn btn-sm" type="button" onclick="cycleFontSize()" id="fontSizeBtn" title="Adjust reading text size">Aa</button>
+      <button class="btn btn-sm" type="button" onclick="toggleDiscoveryPanel()" id="toggleDiscoveryBtn" title="Show or hide search &amp; upload panel">🔎 Library</button>
+      <div class="pomodoro-pill" title="25-Minute Deep Focus Timer">
+        <span>⏱️</span>
+        <span id="pomoDisplay">25:00</span>
+        <button class="btn btn-xs" type="button" onclick="togglePomodoro()" id="pomoBtn">Start</button>
+        <button class="btn btn-xs btn-ghost" type="button" onclick="resetPomodoro()" title="Reset timer">↺</button>
       </div>
-      <button class="btn" onclick="exportBookGuide()">📥 Export</button>
+      <button class="btn" type="button" onclick="openAiModal()">🤖 AI Engine</button>
+      <button class="btn" type="button" onclick="exportBookGuide()" title="Export Markdown Study Guide">📥 Export</button>
     </div>
   </header>
 
   <main class="container">
-    <section class="discovery-panel">
+    <section class="discovery-panel" id="discoveryPanel">
       <div class="discovery-grid">
         <div>
-          <h2 class="search-title">Discover Any Book Over the Internet</h2>
-          <p class="search-desc">Smart Confidence Filter: Automatically displays the <strong>Top 3</strong> matches when certainty is high (&ge;80%) or the <strong>Top 5</strong> relevant candidates when a query is broad.</p>
+          <div class="discovery-title-row">
+            <h2 class="search-title">Discover Any Book Over the Internet</h2>
+            <span class="kbd-hint" title="Keyboard shortcuts">Shortcuts: <kbd>Space</kbd> Audio · <kbd>←/→</kbd> Chapters · <kbd>M</kbd> Mode</span>
+          </div>
+          <p class="search-desc">Smart Confidence Filter: Automatically displays the <strong>Top 3</strong> matches when certainty is high (&ge;80%) or the <strong>Top 5</strong> candidates when a query is broad.</p>
           <div class="search-bar">
-            <input type="text" id="searchInput" class="search-input" placeholder="Search any book title, topic, or author (e.g., Atomic Habits, Sapiens, Dune)..." onkeydown="if(event.key==='Enter') searchInternetBooks()" />
-            <button class="btn btn-primary" onclick="searchInternetBooks()" id="searchBtn">🔍 Search Internet</button>
+            <div class="search-input-wrap">
+              <input type="text" id="searchInput" class="search-input" placeholder="Search any book title, topic, or author (e.g., Atomic Habits, Sapiens, Dune)..." onkeydown="if(event.key==='Enter') searchInternetBooks()" />
+              <button type="button" class="clear-input-btn hidden" id="clearSearchBtn" onclick="clearSearchInput()" aria-label="Clear search">✕</button>
+            </div>
+            <button class="btn btn-primary" type="button" onclick="searchInternetBooks()" id="searchBtn">🔍 Search Internet</button>
           </div>
           <div class="sample-chips">
-            <span class="chip-label">Try searching:</span>
-            <span class="chip" onclick="quickSearch('Atomic Habits James Clear')">Atomic Habits (High Certainty &rarr; Top 3)</span>
-            <span class="chip" onclick="quickSearch('History')">"History" (Broad Query &rarr; Top 5)</span>
-            <span class="chip" onclick="quickSearch('Sapiens Yuval Noah Harari')">Sapiens</span>
-            <span class="chip" onclick="quickSearch('The Alchemist Paulo Coelho')">The Alchemist</span>
+            <span class="chip-label">Quick picks:</span>
+            <button type="button" class="chip" onclick="quickSearch('Atomic Habits James Clear')">Atomic Habits (Top 3)</button>
+            <button type="button" class="chip" onclick="quickSearch('History')">"History" (Broad &rarr; Top 5)</button>
+            <button type="button" class="chip" onclick="quickSearch('Sapiens Yuval Noah Harari')">Sapiens</button>
+            <button type="button" class="chip" onclick="quickSearch('Deep Work Cal Newport')">Deep Work</button>
+            <button type="button" class="chip" onclick="quickSearch('The Psychology of Money')">Psychology of Money</button>
           </div>
         </div>
-        <label class="upload-box" for="fileUploadInput">
+
+        <label class="upload-box" id="uploadDropZone" for="fileUploadInput">
           <input type="file" id="fileUploadInput" accept=".txt,.md,.pdf,.json" class="hidden" onchange="handleBookUpload(event)" />
-          <div style="font-size:1.85rem;margin-bottom:0.3rem;">📂</div>
-          <div style="font-weight:700;font-size:0.92rem;">Upload Your Own Book</div>
-          <div style="font-size:0.76rem;color:var(--text-muted);margin-top:0.2rem;">Supports <strong>.PDF, .TXT, .MD</strong> — Divides into chapters &amp; generates Study + Story lessons</div>
+          <div class="upload-icon">📂</div>
+          <div class="upload-heading">Upload or Drop Your Own Book</div>
+          <div class="upload-sub">Supports <strong>.PDF, .TXT, .MD</strong> — Smart chapter detection &amp; instant Story + Study synthesis</div>
+          <div id="uploadProgressWrap" class="upload-progress hidden">
+            <div class="mastery-track"><div class="mastery-fill" id="uploadProgressBar" style="width:0%"></div></div>
+            <span id="uploadProgressLabel">Reading document...</span>
+          </div>
         </label>
       </div>
+
       <div id="searchResultsDrawer" class="results-drawer hidden">
         <div class="certainty-bar-row">
           <span id="certaintyBadge" class="cert-badge cert-high">🎯 High Certainty Match — Top 3 Shown</span>
           <div style="display:flex;gap:0.45rem;">
-            <button class="btn btn-sm" onclick="toggleTopCountOverride()">Switch Top 3 / Top 5</button>
-            <button class="btn btn-sm" onclick="document.getElementById('searchResultsDrawer').classList.add('hidden')">✕ Hide</button>
+            <button class="btn btn-sm" type="button" onclick="toggleTopCountOverride()">Switch Top 3 / Top 5</button>
+            <button class="btn btn-sm" type="button" onclick="document.getElementById('searchResultsDrawer').classList.add('hidden')">✕ Hide</button>
           </div>
         </div>
         <div id="resultsGrid" class="results-grid"></div>
@@ -77,79 +99,135 @@
       <aside class="sidebar">
         <div class="book-profile">
           <div class="book-cover-lg" id="activeBookCover">📘</div>
-          <div>
+          <div class="book-profile-meta">
             <h3 id="activeBookTitle">Atomic Habits</h3>
             <p id="activeBookAuthor">by James Clear</p>
             <span class="match-pill" id="activeBookCategory">Behavioral Psychology • 2018</span>
           </div>
         </div>
+
         <div class="progress-wrap">
-          <div class="progress-label"><span>Book Progress</span><span id="bookProgressText">0/1 Completed</span></div>
+          <div class="progress-label">
+            <span>Book Mastery</span>
+            <span id="bookProgressText">0/1 Completed</span>
+          </div>
           <div class="mastery-track"><div class="mastery-fill" id="bookProgressFill" style="width:0%"></div></div>
         </div>
-        <div style="display:flex;justify-content:space-between;align-items:center;">
-          <span style="font-size:0.74rem;text-transform:uppercase;color:var(--text-muted);font-weight:700;">Interactive Chapters</span>
-          <span id="chapterCountLabel" style="font-size:0.74rem;color:var(--accent-primary);">1 Lesson</span>
+
+        <div class="sidebar-section-head">
+          <span>Interactive Chapters</span>
+          <span id="chapterCountLabel" class="accent-label">1 Lesson</span>
         </div>
+
+        <div id="chapterFilterWrap" class="chapter-filter-wrap hidden">
+          <input type="text" id="chapterFilterInput" class="form-control form-control-sm" placeholder="Filter chapters..." oninput="renderChapterListOnly()" />
+        </div>
+
         <div class="chapter-list" id="chapterList"></div>
-        <button class="story-summary-btn" onclick="switchStageTab('summary')">🌟 Full Book Story Summary</button>
-        <div style="margin-top:1.15rem;padding-top:0.9rem;border-top:1px solid var(--border-color);">
-          <div style="font-size:0.74rem;text-transform:uppercase;color:var(--text-muted);font-weight:700;margin-bottom:0.5rem;">📚 My Private Bookshelf</div>
-          <div id="userBookshelfList" style="display:flex;flex-direction:column;gap:0.35rem;max-height:170px;overflow-y:auto;"></div>
+
+        <button class="story-summary-btn" type="button" onclick="switchStageTab('summary')">🌟 Full 4-Act Book Story</button>
+
+        <div class="bookshelf-block">
+          <div class="sidebar-section-head" style="margin-bottom:0.45rem;">
+            <span>📚 My Private Bookshelf</span>
+            <span id="shelfCountBadge" class="muted-count">0</span>
+          </div>
+          <div id="userBookshelfList" class="bookshelf-list"></div>
         </div>
       </aside>
 
       <div class="stage">
-        <div class="stage-tabs">
-          <button class="tab-btn active" id="tabLesson" onclick="switchStageTab('lesson')">📖 Chapter Lesson &amp; Visuals</button>
-          <button class="tab-btn" id="tabSummary" onclick="switchStageTab('summary')">📜 Book Summary (As a Story)</button>
-          <button class="tab-btn" id="tabQuiz" onclick="switchStageTab('quiz')">🧠 Mastery Quiz</button>
-          <button class="tab-btn" id="tabNotes" onclick="switchStageTab('notes')">📌 Study Notes</button>
+        <div class="stage-tabs" role="tablist">
+          <button class="tab-btn active" type="button" id="tabLesson" onclick="switchStageTab('lesson')">📖 Chapter Lesson &amp; Visuals</button>
+          <button class="tab-btn" type="button" id="tabSummary" onclick="switchStageTab('summary')">📜 4-Act Book Story</button>
+          <button class="tab-btn" type="button" id="tabQuiz" onclick="switchStageTab('quiz')">🧠 Mastery Quiz <span class="tab-pill" id="quizTabBadge"></span></button>
+          <button class="tab-btn" type="button" id="tabNotes" onclick="switchStageTab('notes')">📌 Knowledge Vault <span class="tab-pill" id="notesTabBadge">0</span></button>
         </div>
 
+        <!-- TAB 1: LESSON & VISUALS -->
         <div id="viewLesson">
           <div id="aiStatusBanner" class="ai-banner hidden">
-            <span id="aiBannerText">🤖 AI Engine Ready</span>
-            <button class="btn btn-sm" onclick="generateChapterWithAI(activeBook.chapters[activeChapterIdx], true)">✨ Regenerate with AI</button>
+            <div class="ai-banner-left">
+              <span class="pulse-dot" id="aiPulseDot"></span>
+              <span id="aiBannerText">🤖 AI Engine Ready</span>
+            </div>
+            <div class="ai-banner-actions">
+              <span id="aiTelemetryBadge" class="telemetry-pill hidden"></span>
+              <button class="btn btn-sm" type="button" onclick="generateChapterWithAI(activeBook.chapters[activeChapterIdx], true)">✨ Regenerate</button>
+            </div>
           </div>
 
           <div class="lesson-top">
             <div>
-              <div class="eyebrow" id="lessonEyebrow">CHAPTER 1 • STORY IMMERSION MODE</div>
+              <div class="eyebrow-row">
+                <span class="eyebrow" id="lessonEyebrow">CHAPTER 1 • STORY IMMERSION MODE</span>
+                <span class="read-time-pill" id="readTimePill">⏱ ~2 min read</span>
+              </div>
               <h1 class="lesson-title" id="lessonTitle">The Surprising Power of Tiny 1% Shifts</h1>
             </div>
-            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
-              <button class="btn btn-primary" onclick="toggleSpeechPlayback()" id="heroSpeakBtn">🔊 Listen to Lesson</button>
-              <button class="btn" id="completeChBtn" onclick="toggleChapterComplete(activeChapterIdx)">☑️ Mark Complete</button>
-              <button class="btn" onclick="regenerateVisualScene()">🎨 Remix Visual</button>
-              <button class="btn" id="toggleVisBtn" onclick="toggleVisualFrame()">🙈 Hide Visual</button>
+            <div class="lesson-actions">
+              <button class="btn btn-primary" type="button" onclick="toggleSpeechPlayback()" id="heroSpeakBtn">🔊 Listen</button>
+              <button class="btn" type="button" id="completeChBtn" onclick="toggleChapterComplete(activeChapterIdx)">☑️ Mark Complete</button>
+              <button class="btn" type="button" onclick="regenerateVisualScene()" title="Generate a fresh visual palette and composition">🎨 Remix</button>
+              <button class="btn" type="button" id="toggleVisBtn" onclick="toggleVisualFrame()">🙈 Hide Visual</button>
             </div>
           </div>
 
-          <div class="visual-frame">
-            <div class="visual-stage">
+          <div class="visual-frame" id="visualFrame">
+            <div class="visual-stage" id="visualStage">
               <canvas id="procVisualCanvas" class="proc-canvas"></canvas>
               <div id="svgVisualContainer" class="visual-svg"></div>
-              <span class="visual-status-pill" id="visualStatusPill">✨ Studio Visual</span>
+              <div id="visualNodeTooltip" class="chart-tooltip hidden"></div>
+              <div class="visual-top-controls">
+                <span class="visual-status-pill" id="visualStatusPill">✨ Studio Visual</span>
+                <div class="visual-tool-btns">
+                  <button type="button" class="visual-icon-btn" onclick="downloadVisualSnapshot()" title="Download visual as high-res PNG">📷 PNG</button>
+                  <button type="button" class="visual-icon-btn" onclick="openVisualLightbox()" title="Expand visual fullscreen">⛶ Expand</button>
+                </div>
+              </div>
             </div>
-            <div class="visual-footer"><span id="visualCaption"></span></div>
+            <div class="visual-footer">
+              <span id="visualCaption"></span>
+              <span class="visual-hint" id="visualInteractiveHint">Click nodes or Remix to explore scene</span>
+            </div>
           </div>
 
           <div class="narrative-box" id="lessonNarrativeBox"></div>
+
           <div class="callout-box">
             <h4 id="calloutHeading">✨ Core Story Moral &amp; Metaphor</h4>
             <p id="calloutBody"></p>
           </div>
 
+          <!-- FAST AI CHAPTER LENS (1-CLICK INSIGHTS & Q&A) -->
+          <div class="ai-lens-card">
+            <div class="ai-lens-header">
+              <span class="ai-lens-title">⚡ Instant AI Chapter Lens</span>
+              <div class="ai-lens-chips">
+                <button type="button" class="chip" onclick="askChapterLens('eli12')">💡 Explain Simply</button>
+                <button type="button" class="chip" onclick="askChapterLens('action')">🛠️ 3-Step Action Plan</button>
+                <button type="button" class="chip" onclick="askChapterLens('counter')">⚖️ Critical Counterpoint</button>
+              </div>
+            </div>
+            <div class="ai-lens-bar">
+              <input type="text" id="chapterQuestionInput" class="search-input search-input-sm" placeholder="Ask anything about this chapter (e.g., How do I apply this daily?)..." onkeydown="if(event.key==='Enter') askChapterLens('custom')" />
+              <button type="button" class="btn btn-sm btn-primary" id="askLensBtn" onclick="askChapterLens('custom')">Ask AI</button>
+            </div>
+            <div id="chapterLensOutput" class="ai-lens-output hidden"></div>
+          </div>
+
           <!-- STORY MODE ENRICHMENT -->
           <div id="storyEnrichmentBlock" class="enrichment-grid">
             <div class="enrich-card">
-              <h4>🎭 Story Cast &amp; Central Themes</h4>
+              <h4>🎭 Story Cast &amp; Central Archetypes</h4>
               <ul class="bullet-list" id="storyCharactersList"></ul>
             </div>
             <div class="enrich-card">
               <h4>🧭 What Happens Next (Chapter Bridge)</h4>
-              <p id="storyNextBridgeText" style="font-size:0.9rem;color:var(--text-secondary);"></p>
+              <p id="storyNextBridgeText" class="secondary-copy"></p>
+              <div style="margin-top:0.85rem;">
+                <button type="button" class="btn btn-sm" id="peekAnalyticsBtn" onclick="toggleStoryStudyDrawer()">📊 Show Flashcards &amp; Analytics Below</button>
+              </div>
             </div>
           </div>
 
@@ -158,71 +236,132 @@
             <div class="enrichment-grid">
               <div class="enrich-card">
                 <h4>📝 Chapter Executive Summary</h4>
-                <p id="studyChapterSummary" style="font-size:0.88rem;color:var(--text-secondary);margin-bottom:0.85rem;"></p>
-                <h4 style="margin-top:0.5rem;">🏷️ Topics Covered</h4>
+                <p id="studyChapterSummary" class="secondary-copy" style="margin-bottom:0.85rem;"></p>
+                <h4 style="margin-top:0.5rem;">🏷️ Key Concepts &amp; Topics</h4>
                 <div class="topic-pills" id="studyTopicsPills"></div>
               </div>
               <div class="enrich-card">
-                <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:0.5rem;">
-                  <h4 style="margin:0;">⚡ Points to Remember</h4>
-                  <button class="btn btn-sm" onclick="autoGenerpZEAWYtiB6bJ16NuLbGCc6CZ6jJdKfb63()">📌 Save to Notes</button>
+                <div class="card-head-flex">
+                  <h4 style="margin:0;">⚡ High-Yield Points to Remember</h4>
+                  <button class="btn btn-sm" type="button" onclick="saveKeyPointsToNotes()">📌 Save All to Vault</button>
                 </div>
                 <ul class="bullet-list" id="studyPointsList"></ul>
               </div>
             </div>
           </div>
 
+          <!-- FLASHCARDS & 3-CHART INTERACTIVE ANALYTICS SUITE -->
           <div id="studyExtrasSection">
             <div class="section-header-row">
-              <h3 class="section-h3">📌 Important Definitions &amp; Flashcards</h3>
+              <div>
+                <h3 class="section-h3">📌 Active-Recall Flashcards &amp; Definitions</h3>
+                <p class="section-sub">Click any card to flip between Term and Definition + Concrete Example</p>
+              </div>
               <div class="mastery-bar-wrap">
                 <span id="masteryText">0/3 Mastered</span>
-                <div class="mastery-track" style="width:100px;"><div class="mastery-fill" id="masteryFill" style="width:0%"></div></div>
+                <div class="mastery-track" style="width:110px;"><div class="mastery-fill" id="masteryFill" style="width:0%"></div></div>
               </div>
             </div>
             <div class="defs-grid" id="definitionsGrid"></div>
 
-            <h3 class="section-h3" style="margin-bottom:0.8rem;">📊 Study Analytics &amp; Concept Graphs</h3>
-            <div class="graphs-row">
-              <div class="graph-box"><div class="graph-title"><span>Compound Trajectory &amp; Retention Curve</span></div><div class="canvas-holder"><canvas id="studyChart1"></canvas></div></div>
-              <div class="graph-box"><div class="graph-title"><span>Chapter Analytical Pillars &amp; Weight</span></div><div class="canvas-holder"><canvas id="studyChart2"></canvas></div></div>
+            <div class="section-header-row" style="margin-top:1.6rem;">
+              <div>
+                <h3 class="section-h3">📊 Interactive Chapter Analytics &amp; Concept Graphs</h3>
+                <p class="section-sub">Hover or tap data points to inspect chapter-specific dynamics, concept weights, and mastery radar</p>
+              </div>
+              <span class="match-pill" id="graphSourceBadge">Data-Driven Model</span>
             </div>
+
+            <div class="graphs-trio">
+              <div class="graph-box">
+                <div class="graph-title">
+                  <span id="chart1Title">Compound Trajectory &amp; Retention Curve</span>
+                </div>
+                <div class="canvas-holder">
+                  <canvas id="studyChart1"></canvas>
+                  <div id="chartTooltip1" class="chart-tooltip hidden"></div>
+                </div>
+              </div>
+
+              <div class="graph-box">
+                <div class="graph-title">
+                  <span id="chart2Title">Analytical Pillars &amp; Impact Weight</span>
+                </div>
+                <div class="canvas-holder">
+                  <canvas id="studyChart2"></canvas>
+                  <div id="chartTooltip2" class="chart-tooltip hidden"></div>
+                </div>
+              </div>
+
+              <div class="graph-box">
+                <div class="graph-title">
+                  <span id="chart3Title">5-Axis Cognitive &amp; Mastery Radar</span>
+                </div>
+                <div class="canvas-holder">
+                  <canvas id="studyChart3"></canvas>
+                  <div id="chartTooltip3" class="chart-tooltip hidden"></div>
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <!-- CHAPTER FOOTER NAVIGATION -->
+          <div class="chapter-nav-footer">
+            <button type="button" class="btn" id="prevChapterBtn" onclick="selectChapter(activeChapterIdx - 1)">← Previous Lesson</button>
+            <span class="chapter-pos-label" id="chapterPosLabel">Lesson 1 of 1</span>
+            <button type="button" class="btn btn-primary" id="nextChapterBtn" onclick="selectChapter(activeChapterIdx + 1)">Next Lesson →</button>
           </div>
         </div>
 
+        <!-- TAB 2: 4-ACT BOOK SUMMARY -->
         <div id="viewSummary" class="hidden">
           <div class="lesson-top">
             <div>
-              <div class="eyebrow">COMPLETE BOOK SYNTHESIS • THE NARRATIVE ARC</div>
+              <div class="eyebrow">COMPLETE BOOK SYNTHESIS • THE 4-ACT NARRATIVE ARC</div>
               <h1 class="lesson-title" id="summaryBookTitle">The Complete Story</h1>
             </div>
-            <div style="display:flex;gap:0.5rem;">
-              <button class="btn" onclick="generateBookStorySummaryWithAI()">✨ Generate with AI</button>
-              <button class="btn btn-primary" onclick="speakFullBookStory()">🔊 Narrate Entire Book Story</button>
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+              <button class="btn" type="button" onclick="generateBookStorySummaryWithAI()">✨ Synthesize with AI</button>
+              <button class="btn btn-primary" type="button" onclick="speakFullBookStory()">🔊 Narrate Entire Story</button>
             </div>
           </div>
-          <p style="color:var(--text-secondary);margin-bottom:1.25rem;" id="summaryIntroText"></p>
+          <p class="summary-intro-copy" id="summaryIntroText"></p>
           <div id="storySummaryActs"></div>
         </div>
 
+        <!-- TAB 3: MASTERY QUIZ -->
         <div id="viewQuiz" class="hidden">
           <div class="lesson-top">
             <div>
               <div class="eyebrow">ACTIVE RECALL &amp; COMPREHENSION CHECK</div>
               <h1 class="lesson-title">Test Your Mastery of This Chapter</h1>
             </div>
-            <button class="btn" onclick="generateChapterWithAI(activeBook.chapters[activeChapterIdx], true)">✨ Generate Fresh AI Questions</button>
+            <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+              <button class="btn" type="button" onclick="resetChapterQuiz()">🔄 Reset Answers</button>
+              <button class="btn btn-primary" type="button" onclick="generateChapterWithAI(activeBook.chapters[activeChapterIdx], true)">✨ Fresh AI Quiz</button>
+            </div>
           </div>
+          <div id="quizScoreBanner" class="quiz-score-banner"></div>
           <div id="quizContainer"></div>
         </div>
 
+        <!-- TAB 4: NOTES / KNOWLEDGE VAULT -->
         <div id="viewNotes" class="hidden">
           <div class="lesson-top">
-            <div><div class="eyebrow">PERSONAL KNOWLEDGE VAULT</div><h1 class="lesson-title">Saved Highlights &amp; Study Notes</h1></div>
+            <div>
+              <div class="eyebrow">PERSONAL KNOWLEDGE VAULT</div>
+              <h1 class="lesson-title">Saved Highlights &amp; Study Notes</h1>
+            </div>
+            <div style="display:flex;gap:0.5rem;">
+              <button class="btn btn-sm" type="button" onclick="exportNotesOnly()">📋 Copy All Notes</button>
+            </div>
           </div>
           <div class="notes-composer">
-            <input type="text" id="customNoteInput" class="search-input" placeholder="Write a personal takeaway or question for this chapter..." onkeydown="if(event.key==='Enter') addCustomNote()" />
-            <button class="btn btn-primary" onclick="addCustomNote()">+ Add Note</button>
+            <input type="text" id="customNoteInput" class="search-input" placeholder="Write a personal takeaway, insight, or question for this chapter..." onkeydown="if(event.key==='Enter') addCustomNote()" />
+            <button class="btn btn-primary" type="button" onclick="addCustomNote()">+ Add Note</button>
+          </div>
+          <div class="notes-filter-bar">
+            <input type="text" id="notesSearchInput" class="form-control form-control-sm" placeholder="Filter saved notes by keyword or chapter..." oninput="renderNotesTab()" />
           </div>
           <div id="notesListContainer"></div>
         </div>
@@ -230,63 +369,130 @@
     </section>
   </main>
 
-  <div id="aiModal" class="modal-backdrop hidden">
+  <!-- AI SETTINGS & EFFICIENCY MODAL -->
+  <div id="aiModal" class="modal-backdrop hidden" onclick="if(event.target===this) closeAiModal()">
     <div class="modal-card">
-      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:1rem;">
-        <h2 style="font-family:var(--font-heading);">🤖 AI Story &amp; Study Engine</h2>
-        <button class="btn btn-sm" onclick="closeAiModal()">✕</button>
+      <div class="modal-header">
+        <h2 style="font-family:var(--font-heading);font-size:1.3rem;">🤖 AI Story &amp; Study Engine</h2>
+        <button class="btn btn-sm" type="button" onclick="closeAiModal()">✕</button>
       </div>
+
+      <div class="tier-callout">
+        <div>
+          <strong>⚡ Fast Free-Tier Architecture Active ($0 Spend)</strong>
+          <p>Uses compact structured schemas with <code>gemini-3.5-flash-lite</code> + local Studio Canvas/SVG rendering for sub-3s lessons without paid image API charges.</p>
+        </div>
+      </div>
+
       <div class="form-group">
-        <label>AI Provider</label>
+        <label for="aiProviderSelect">AI Provider</label>
         <select id="aiProviderSelect" class="form-control" onchange="toggleAiProviderFields()">
-          <option value="ollama">🦙 Local Ollama (Free, Private, Offline)</option>
-          <option value="gemini">✨ Google Gemini API</option>
-          <option value="openai">🧠 OpenAI API</option>
-          <option value="groq">⚡ Groq API (Ultra-Fast)</option>
+          <option value="gemini">✨ Google Gemini Flash-Lite (Recommended • Fast &amp; Free Tier)</option>
+          <option value="ollama">🦙 Local Ollama (100% Offline &amp; Private)</option>
+          <option value="groq">⚡ Groq Cloud API (Llama 3.3 70B)</option>
+          <option value="openai">🧠 OpenAI API (GPT-4o-mini)</option>
         </select>
       </div>
-      <div id="ollamaFields">
-        <div class="form-group"><label>Ollama Server URL</label><input id="ollamaUrlInput" class="form-control" value="http://localhost:11434" /></div>
-        <div class="form-group"><label>Ollama Model Name</label><input id="ollamaModelInput" class="form-control" value="llama3.2" /></div>
-        <p id="ollamaStatus" style="font-size:0.78rem;color:var(--text-secondary);margin-bottom:1rem;"></p>
+
+      <div id="ollamaFields" class="hidden">
+        <div class="form-group">
+          <label for="ollamaUrlInput">Ollama Server URL</label>
+          <input id="ollamaUrlInput" class="form-control" value="http://localhost:11434" />
+        </div>
+        <div class="form-group">
+          <label for="ollamaModelInput">Ollama Model Name</label>
+          <input id="ollamaModelInput" class="form-control" value="llama3.2" />
+        </div>
+        <p id="ollamaStatus" style="font-size:0.78rem;color:var(--text-secondary);margin-bottom:0.85rem;"></p>
       </div>
-      <div id="cloudApiFields" class="hidden">
-        <div class="form-group"><label>Personal provider API key</label><input id="apiKeyInput" type="password" class="form-control" placeholder="Paste a personal API key, or leave blank..." /><p style="font-size:0.76rem;color:var(--text-muted);margin-top:0.35rem;">When blank, Gemini uses the deployed Vercel server key. Opening index.html directly cannot reach the Gemini service.</p></div>
-        <div class="form-group"><label>Model (for OpenAI)</label><input id="openaiModelInput" class="form-control" value="gpt-4o-mini" /></div>
+
+      <div id="cloudApiFields">
+        <div class="form-group">
+          <label for="apiKeyInput">Personal API Key (Optional for deployed Gemini)</label>
+          <input id="apiKeyInput" type="password" class="form-control" placeholder="Leave blank to use server GEMINI_API_KEY, or paste your key..." />
+          <p class="field-help">When blank, Gemini uses the server <code>/api/gemini</code> endpoint (<code>npm start</code> locally or Vercel).</p>
+        </div>
+        <div class="form-group" id="openaiModelGroup">
+          <label for="openaiModelInput">OpenAI Model Name</label>
+          <input id="openaiModelInput" class="form-control" value="gpt-4o-mini" />
+        </div>
       </div>
-      <div style="display:flex;justify-content:flex-end;gap:0.6rem;">
-        <button class="btn" onclick="closeAiModal()">Cancel</button>
-        <button class="btn btn-primary" onclick="saveAiSettings()">Save &amp; Explain Chapter</button>
+
+      <div class="form-group settings-toggles">
+        <label class="checkbox-row">
+          <input type="checkbox" id="prefetchToggleInput" checked />
+          <span><strong>Smart Lookahead Prefetch</strong> — Quietly pre-cache the next chapter in idle time for 0ms transitions</span>
+        </label>
+        <label class="checkbox-row">
+          <input type="checkbox" id="budgetCapToggleInput" checked />
+          <span><strong>Safety Spend Cap ($3.00 Guard)</strong> — Track estimated token usage &amp; block paid key calls if estimated spend reaches $3.00 (<span id="spendTrackerText">$0.000 used</span>)</span>
+        </label>
       </div>
+
+      <div class="modal-footer">
+        <button class="btn btn-sm" type="button" onclick="resetUsageStats()">Reset Stats</button>
+        <div style="display:flex;gap:0.55rem;">
+          <button class="btn" type="button" onclick="closeAiModal()">Cancel</button>
+          <button class="btn btn-primary" type="button" onclick="saveAiSettings()">Save &amp; Enhance Chapter</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- FULLSCREEN VISUAL LIGHTBOX -->
+  <div id="visualLightbox" class="modal-backdrop hidden" onclick="if(event.target===this) closeVisualLightbox()">
+    <div class="lightbox-card">
+      <div class="lightbox-header">
+        <div>
+          <span class="eyebrow" id="lightboxEyebrow">STUDIO VISUAL</span>
+          <h3 id="lightboxTitle" style="font-family:var(--font-heading);">Chapter Visual</h3>
+        </div>
+        <div style="display:flex;gap:0.5rem;">
+          <button class="btn btn-sm" type="button" onclick="downloadVisualSnapshot()">📷 Save PNG</button>
+          <button class="btn btn-sm" type="button" onclick="closeVisualLightbox()">✕ Close</button>
+        </div>
+      </div>
+      <div class="lightbox-stage">
+        <canvas id="lightboxCanvas" class="proc-canvas"></canvas>
+        <div id="lightboxSvgContainer" class="visual-svg"></div>
+      </div>
+      <p id="lightboxCaption" class="lightbox-caption"></p>
     </div>
   </div>
 
   <footer class="audio-dock">
     <div class="audio-left">
-      <button class="play-btn" id="dockPlayBtn" onclick="toggleSpeechPlayback()">▶</button>
-      <div>
-        <div style="font-size:0.85rem;font-weight:700;" id="audioTrackName">Ready to Narrate</div>
-        <div style="font-size:0.73rem;color:var(--accent-primary);" id="audioModeLabel">Warm Storyteller Voice + Cinematic Pad</div>
+      <button class="play-btn" type="button" id="dockPlayBtn" onclick="toggleSpeechPlayback()" aria-label="Play or pause narration">▶</button>
+      <div class="audio-meta">
+        <div class="audio-track-title" id="audioTrackName">Ready to Narrate</div>
+        <div class="audio-track-sub" id="audioModeLabel">Warm Storyteller Voice + Cinematic Pad</div>
       </div>
-      <div class="eq-bars" id="eqVisualizer"><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div></div>
+      <div class="eq-bars" id="eqVisualizer" aria-hidden="true">
+        <div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div><div class="eq-bar"></div>
+      </div>
     </div>
     <div class="audio-right">
-      <select class="select-box" id="voiceSelect" onchange="changeNarratorVoice(this.value)"><option value="">Default Voice</option></select>
-      <select class="select-box" id="bgTuneSelect" onchange="changeAmbientTune(this.value)">
-        <option value="auto">🎵 Auto Tune (Story/Study)</option>
-        <option value="story_pad">🎻 Story Mode: Warm Pad</option>
-        <option value="study_binaural">🧠 Study Mode: 40Hz Focus</option>
-        <option value="study_lofi">🎹 Study Mode: Lo-Fi Chords</option>
-        <option value="off">🔇 Tune Off</option>
+      <select class="select-box" id="voiceSelect" aria-label="Narrator voice" onchange="changeNarratorVoice(this.value)"><option value="">Default Voice</option></select>
+      <select class="select-box" id="bgTuneSelect" aria-label="Ambient background sound" onchange="changeAmbientTune(this.value)">
+        <option value="auto">🎵 Auto Ambient (Story/Study)</option>
+        <option value="story_pad">🎻 Story: Warm Cinematic Pad</option>
+        <option value="study_binaural">🧠 Study: 40Hz Gamma Focus</option>
+        <option value="study_lofi">🎹 Study: Velvet Lo-Fi Chords</option>
+        <option value="off">🔇 Ambient Off</option>
       </select>
-      <select class="select-box" id="speechRateSelect" onchange="updateSpeechRate(this.value)">
-        <option value="0.9">0.9x</option><option value="1.0" selected>1.0x</option><option value="1.15">1.15x</option><option value="1.3">1.3x</option>
+      <select class="select-box" id="speechRateSelect" aria-label="Narration speed" onchange="updateSpeechRate(this.value)">
+        <option value="0.9">0.9x</option>
+        <option value="1.0" selected>1.0x</option>
+        <option value="1.15">1.15x</option>
+        <option value="1.3">1.3x</option>
+        <option value="1.5">1.5x</option>
       </select>
-      <button class="btn btn-sm" onclick="stopAllAudio()">⏹ Stop</button>
+      <button class="btn btn-sm" type="button" onclick="stopAllAudio()">⏹ Stop</button>
     </div>
   </footer>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  <script src="visuals.js"></script>
   <script src="app.js"></script>
 </body>
 </html>
