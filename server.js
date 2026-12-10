@@ -2,6 +2,7 @@ const http = require("http");
 const fs = require("fs");
 const path = require("path");
 const geminiHandler = require("./api/gemini");
+const ttsHandler = require("./api/tts");
 
 // Load .env if present (zero external dependencies)
 const envPath = path.join(__dirname, ".env");
@@ -38,7 +39,8 @@ const ROOT = __dirname;
 const server = http.createServer(async (req, res) => {
   const parsedUrl = new URL(req.url, `http://${req.headers.host || "localhost"}`);
 
-  if (parsedUrl.pathname === "/api/gemini") {
+  if (parsedUrl.pathname === "/api/gemini" || parsedUrl.pathname === "/api/tts") {
+    const activeHandler = parsedUrl.pathname === "/api/tts" ? ttsHandler : geminiHandler;
     let rawBody = "";
     req.on("data", (chunk) => {
       rawBody += chunk;
@@ -65,7 +67,7 @@ const server = http.createServer(async (req, res) => {
         }
       };
       try {
-        await geminiHandler(req, resAdapter);
+        await activeHandler(req, resAdapter);
       } catch (err) {
         resAdapter.status(500).json({ error: err.message || "Internal server error" });
       }

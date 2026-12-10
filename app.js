@@ -6,6 +6,21 @@
 window.currentMode = "story";
 window.activeChapterIdx = 0;
 window.visualSeed = 101;
+window.currentLang = localStorage.getItem("luminaread_lang_v1") || "en";
+
+const LANG_META = {
+  en: { code: "en", name: "English", nativeName: "English", bcp47: "en-US", prefix: "en", rtl: false },
+  ur: { code: "ur", name: "Urdu", nativeName: "اردو", bcp47: "ur-PK", prefix: "ur", rtl: true },
+  hi: { code: "hi", name: "Hindi", nativeName: "हिंदी", bcp47: "hi-IN", prefix: "hi", rtl: false },
+  tr: { code: "tr", name: "Turkish", nativeName: "Türkçe", bcp47: "tr-TR", prefix: "tr", rtl: false }
+};
+if (!LANG_META[window.currentLang]) window.currentLang = "en";
+
+let voiceEngineMode = localStorage.getItem("luminaread_voice_engine_v1") || "auto";
+let activeCloudAudio = null;
+let ttsSessionId = 0;
+const clientTtsBlobCache = new Map();
+const inFlightTranslations = new Map();
 
 let activeStageTab = "lesson";
 let storyDrawerOpen = false;
@@ -812,10 +827,16 @@ async function askChapterLens(mode) {
   outEl.textContent = "⚡ Thinking with Flash-Lite...";
   if (btn) btn.disabled = true;
 
+  const langMeta = LANG_META[window.currentLang] || LANG_META.en;
+  const langDirective = window.currentLang === "en"
+    ? "Respond clearly in English."
+    : `Respond naturally and fluently in ${langMeta.name} (${langMeta.nativeName} script). Keep key technical terms clear.`;
+
   const prompt = `Book: "${window.activeBook.title}" by ${window.activeBook.author}
 Chapter ${ch.number}: "${ch.title}"
 Context: ${(ch.studyNarrative || []).join(" ")} ${ch.chapterSummary || ""}
 Reader Request: ${question}
+Language Instruction: ${langDirective}
 
 Return ONLY JSON: {"answer": "Concise, high-impact response in 3-5 short bullet points or sentences"}`;
 
@@ -824,17 +845,17 @@ Return ONLY JSON: {"answer": "Concise, high-impact response in 3-5 short bullet 
       type: "object",
       properties: { answer: { type: "string" } },
       required: ["answer"]
-    }, { maxOutputTokens: 700 });
+    }, { maxOutputTokens: 750 });
     const parsed = JSON.parse(res.text.replace(/```json|```/g, "").trim());
     outEl.textContent = parsed.answer || res.text;
   } catch {
-    // Instant local fallback insight so the feature always works even offline!
+    const loc = getLocalizedChapterView(ch);
     if (mode === "eli12") {
-      outEl.textContent = `💡 Simple Analogy: ${ch.storyMoral}\nIn plain words: ${ch.chapterSummary || ch.studyTakeaway}`;
+      outEl.textContent = `💡 ${loc.storyMoral}\n${loc.chapterSummary || loc.studyTakeaway}`;
     } else if (mode === "action") {
-      outEl.textContent = `🛠️ 3-Step Action Plan:\n1. Spot the trigger: Focus on ${(ch.topicsCovered || ["the core cue"])[0]}.\n2. Apply the 2-minute version: ${(ch.pointsToRemember || [ch.studyTakeaway])[0]}\n3. Track one daily win before bed to reinforce identity.`;
+      outEl.textContent = `🛠️ 1. ${(loc.topicsCovered || ["Focus"])[0]}\n2. ${(loc.pointsToRemember || [loc.studyTakeaway])[0]}\n3. ${loc.studyTakeaway}`;
     } else {
-      outEl.textContent = `📐 Core Synthesis: ${ch.studyTakeaway}\nKey Point: ${(ch.pointsToRemember || [])[1] || ch.storyMoral}`;
+      outEl.textContent = `📐 ${loc.studyTakeaway}\n• ${(loc.pointsToRemember || [])[1] || loc.storyMoral}`;
     }
   } finally {
     if (btn) btn.disabled = false;
@@ -868,12 +889,13 @@ async function generateBookStorySummaryWithAI() {
 }
 
 function saveKeyPointsToNotes() {
-  const ch = window.activeBook.chapters[window.activeChapterIdx];
-  if (!ch) return;
+  const baseCh = window.activeBook.chapters[window.activeChapterIdx];
+  if (!baseCh) return;
+  const ch = getLocalizedChapterView(baseCh);
   const notes = getSavedNotes();
   (ch.pointsToRemember || ch.studyNarrative || []).slice(0, 4).forEach(pt => {
     if (!notes.some(n => n.text === pt)) {
-      notes.unshift({ ch: `Ch. ${ch.number} (Key Point)`, text: pt, date: new Date().toLocaleDateString() });
+      notes.unshift({ ch: `Ch. ${baseCh.number} (${window.currentLang.toUpperCase()})`, text: pt, date: new Date().toLocaleDateString() });
     }
   });
   saveNotesList(notes);
@@ -898,48 +920,85 @@ function stripDryMetadata(rawText) {
     .trim();
 }
 
-function prepareSpeechText(rawText) {
+function prepareSpeechText(rawText, lang = window.currentLang) {
   if (!rawText) return "";
-  return stripDryMetadata(rawText)
+  let cleaned = stripDryMetadata(rawText)
     .replace(/[*_`~#<>[\]{}|\\]/g, " ")
-    .replace(/\bCh\.\s*(\d+)/gi, "Chapter $1")
-    .replace(/\bDr\./g, "Doctor")
-    .replace(/\be\.g\./gi, "for example")
-    .replace(/\bi\.e\./gi, "that is")
-    .replace(/\bvs\./gi, "versus")
-    .replace(/\betc\./gi, "and so on")
-    .replace(/(\d+(?:\.\d+)?)\s*\^\s*(\d+(?:\.\d+)?)/g, "$1 to the power of $2")
-    .replace(/(\d+(?:\.\d+)?)\s*x\b/gi, "$1 times")
-    .replace(/%/g, " percent")
-    .replace(/\s*&\s*/g, " and ")
-    .replace(/\s*→\s*|\s*->\s*/g, " leads to ")
-    .replace(/\s*=\s*/g, " equals ")
-    .replace(/\s*\+\s*/g, " plus ")
-    .replace(/([A-Za-z0-9])\s*\/\s*([A-Za-z0-9])/g, "$1 or $2")
-    .replace(/\//g, " ")
     .replace(/\.{2,}/g, ", ")
     .replace(/[•▪▫◦–—]/g, ", ")
-    .replace(/["'“”‘’()]/g, " ")
-    .replace(/\s+([.,!?;:])/g, "$1")
-    .replace(/([.,!?;:])\1+/g, "$1")
+    .replace(/["'“”‘’]/g, " ");
+
+  if (lang === "en") {
+    cleaned = cleaned
+      .replace(/\bCh\.\s*(\d+)/gi, "Chapter $1")
+      .replace(/\bDr\./g, "Doctor")
+      .replace(/\be\.g\./gi, "for example")
+      .replace(/\bi\.e\./gi, "that is")
+      .replace(/\bvs\./gi, "versus")
+      .replace(/\betc\./gi, "and so on")
+      .replace(/(\d+(?:\.\d+)?)\s*\^\s*(\d+(?:\.\d+)?)/g, "$1 to the power of $2")
+      .replace(/(\d+(?:\.\d+)?)\s*x\b/gi, "$1 times")
+      .replace(/%/g, " percent")
+      .replace(/\s*&\s*/g, " and ")
+      .replace(/\s*→\s*|\s*->\s*/g, " leads to ")
+      .replace(/\s*=\s*/g, " equals ")
+      .replace(/\s*\+\s*/g, " plus ")
+      .replace(/([A-Za-z0-9])\s*\/\s*([A-Za-z0-9])/g, "$1 or $2");
+  } else if (lang === "ur") {
+    cleaned = cleaned.replace(/%/g, " فیصد ").replace(/\s*→\s*|\s*->\s*/g, " سے ");
+  } else if (lang === "hi") {
+    cleaned = cleaned.replace(/%/g, " प्रतिशत ").replace(/\s*→\s*|\s*->\s*/g, " से ");
+  } else if (lang === "tr") {
+    cleaned = cleaned.replace(/(\d+(?:[.,]\d+)?)\s*%/g, "yüzde $1").replace(/\s*→\s*|\s*->\s*/g, " ");
+  }
+
+  return cleaned
+    .replace(/[()/]/g, " ")
+    .replace(/\s+([.,!?;:۔،])/g, "$1")
+    .replace(/([.,!?;:۔،])\1+/g, "$1")
     .replace(/\s{2,}/g, " ")
     .trim()
     .replace(/[.,;:]+$/, "");
 }
 
+function getMatchingDeviceVoices(langCode) {
+  const prefix = (LANG_META[langCode] || LANG_META.en).prefix;
+  return availableVoices.filter(v => (v.lang || "").toLowerCase().startsWith(prefix));
+}
+
 function loadAvailableVoices() {
-  if (!("speechSynthesis" in window)) return;
-  const voices = window.speechSynthesis.getVoices();
-  if (!voices.length) return;
+  const sel = document.getElementById("voiceSelect");
+  const voices = ("speechSynthesis" in window) ? window.speechSynthesis.getVoices() : [];
+  const activePrefix = (LANG_META[window.currentLang] || LANG_META.en).prefix;
+  const langInfo = LANG_META[window.currentLang] || LANG_META.en;
+
   const ranked = [...voices].sort((a, b) => {
-    const score = (v) => (v.lang.startsWith("en") ? 50 : 0) + (/natural|neural|online|google|samantha|aria|jenny|daniel|guy/i.test(v.name) ? 35 : 0);
+    const score = (v) =>
+      ((v.lang || "").toLowerCase().startsWith(activePrefix) ? 120 : 0) +
+      ((v.lang || "").toLowerCase().startsWith("en") ? 25 : 0) +
+      (/natural|neural|online|google|microsoft|samantha|aria|jenny|uzma|asad|swara|madhur|emel|ahmet/i.test(v.name) ? 45 : 0);
     return score(b) - score(a);
   });
   availableVoices = ranked;
-  const sel = document.getElementById("voiceSelect");
+
   if (sel) {
-    sel.innerHTML = ranked.slice(0, 14).map(v => `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name.slice(0, 34))} (${escapeHtml(v.lang)})</option>`).join("");
-    if (!selectedVoiceURI && ranked[0]) selectedVoiceURI = ranked[0].voiceURI;
+    const matching = ranked.filter(v => (v.lang || "").toLowerCase().startsWith(activePrefix));
+    let optionsHtml = "";
+    if (!matching.length || window.currentLang !== "en") {
+      optionsHtml += `<option value="__cloud_neural__">☁️ Neural ${escapeHtml(langInfo.name)} Voice (${escapeHtml(langInfo.nativeName)})</option>`;
+    }
+    optionsHtml += ranked.slice(0, 14).map(v =>
+      `<option value="${escapeHtml(v.voiceURI)}">${escapeHtml(v.name.slice(0, 32))} (${escapeHtml(v.lang)})</option>`
+    ).join("");
+    sel.innerHTML = optionsHtml;
+
+    if (window.currentLang !== "en" && (!matching.length || voiceEngineMode === "cloud")) {
+      selectedVoiceURI = "__cloud_neural__";
+    } else if (matching[0]) {
+      selectedVoiceURI = matching[0].voiceURI;
+    } else if (ranked[0]) {
+      selectedVoiceURI = ranked[0].voiceURI;
+    }
     sel.value = selectedVoiceURI;
   }
 }
@@ -1104,7 +1163,9 @@ async function activateOrSynthesizeBook(meta) {
   renderBookWorkspace();
   stopAllAudio();
   showToast(`📚 Opened "${window.activeBook.title}"`);
-  if (chapterNeedsAI(window.activeBook.chapters[0])) {
+  if (window.currentLang !== "en") {
+    ensureChapterTranslated(window.activeBook.chapters[0], window.currentLang);
+  } else if (chapterNeedsAI(window.activeBook.chapters[0])) {
     generateChapterWithAI(window.activeBook.chapters[0]);
   } else {
     scheduleNextChapterPrefetch();
@@ -1114,18 +1175,19 @@ async function activateOrSynthesizeBook(meta) {
 /* ==========================================================================
    4. VISUAL LOADER BRIDGE
    ========================================================================== */
-function loadChapterVisuals(ch) {
+function loadChapterVisuals(baseCh) {
   const canvas = document.getElementById("procVisualCanvas");
   const container = document.getElementById("svgVisualContainer");
   const pill = document.getElementById("visualStatusPill");
-  if (!canvas || !container || !ch) return;
+  if (!canvas || !container || !baseCh) return;
 
-  renderProceduralCanvasArt(canvas, ch, window.currentMode);
+  const ch = getLocalizedChapterView(baseCh);
+  renderProceduralCanvasArt(canvas, baseCh, window.currentMode);
   const customSvg = window.currentMode === "story" ? ch.storySvg : ch.studySvg;
   container.innerHTML = customSvg || buildChapterSvgOverlay(ch, window.currentMode);
   bindVisualNodeInteractions(container, ch);
 
-  const palette = getScenePalette(ch);
+  const palette = getScenePalette(baseCh);
   if (pill) {
     pill.textContent = window.currentMode === "story"
       ? `✨ Studio Scene • ${palette.label}`
@@ -1622,7 +1684,11 @@ function switchStageTab(tab) {
     document.getElementById("view" + t.charAt(0).toUpperCase() + t.slice(1)).classList.toggle("hidden", tab !== t);
   });
   if (tab === "lesson") renderChapterContent();
-  if (tab === "summary") { renderBookStorySummary(); dirtyTabs.delete("summary"); }
+  if (tab === "summary") {
+    renderBookStorySummary();
+    dirtyTabs.delete("summary");
+    if (window.currentLang !== "en") ensureSummaryTranslated(window.activeBook, window.currentLang);
+  }
   if (tab === "quiz") { renderChapterQuiz(); dirtyTabs.delete("quiz"); }
   if (tab === "notes") { renderNotesTab(); dirtyTabs.delete("notes"); }
 }
@@ -1657,14 +1723,15 @@ function renderChapterListOnly() {
   const listEl = document.getElementById("chapterList");
   if (!listEl) return;
 
-  const html = window.activeBook.chapters.map((ch, idx) => {
-    if (filterVal && !`${ch.number} ${ch.title}`.toLowerCase().includes(filterVal)) return "";
+  const html = window.activeBook.chapters.map((baseCh, idx) => {
+    const ch = getLocalizedChapterView(baseCh);
+    if (filterVal && !`${baseCh.number} ${baseCh.title} ${ch.title}`.toLowerCase().includes(filterVal)) return "";
     const isDone = completedChapters.has(`${bookSlug}-ch-${idx + 1}`);
-    const aiDot = ch.aiEnhanced ? `<span class="ch-ai-dot" title="AI-Enhanced">✦</span>` : "";
+    const aiDot = baseCh.aiEnhanced ? `<span class="ch-ai-dot" title="AI-Enhanced">✦</span>` : "";
     return `
       <button class="chapter-item ${idx === window.activeChapterIdx ? "active" : ""}" type="button" onclick="selectChapter(${idx})">
         <div style="display:flex;align-items:center;gap:0.55rem;min-width:0;">
-          <span class="ch-badge">${ch.number}</span>
+          <span class="ch-badge">${baseCh.number}</span>
           <span style="line-height:1.28;overflow:hidden;text-overflow:ellipsis;">${aiDot}${escapeHtml(ch.title)}</span>
         </div>
         <span>${isDone ? "✅" : ""}</span>
@@ -1734,7 +1801,9 @@ function selectChapter(idx) {
   stopAllAudio();
 
   const ch = window.activeBook.chapters[idx];
-  if (ch && chapterNeedsAI(ch)) {
+  if (window.currentLang !== "en") {
+    ensureChapterTranslated(ch, window.currentLang);
+  } else if (ch && chapterNeedsAI(ch)) {
     generateChapterWithAI(ch);
   } else {
     scheduleNextChapterPrefetch();
@@ -1742,12 +1811,15 @@ function selectChapter(idx) {
 }
 
 function renderChapterContent() {
-  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
-  if (!ch) return;
+  const baseCh = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  if (!baseCh) return;
+  const ch = getLocalizedChapterView(baseCh);
   const isStory = window.currentMode === "story";
   const bookSlug = normalizeStr(window.activeBook.title);
+  const langMeta = LANG_META[window.currentLang] || LANG_META.en;
+  const langSuffix = window.currentLang !== "en" ? ` • ${langMeta.nativeName.toUpperCase()}` : "";
 
-  document.getElementById("lessonEyebrow").textContent = `CHAPTER ${ch.number} • ${isStory ? "STORY IMMERSION MODE" : "STUDY & ANALYTICAL MODE"}`;
+  document.getElementById("lessonEyebrow").textContent = `CHAPTER ${baseCh.number} • ${isStory ? "STORY IMMERSION MODE" : "STUDY & ANALYTICAL MODE"}${langSuffix}`;
   document.getElementById("lessonTitle").textContent = ch.title;
 
   const isDone = completedChapters.has(`${bookSlug}-ch-${window.activeChapterIdx + 1}`);
@@ -1759,7 +1831,7 @@ function renderChapterContent() {
   const readPill = document.getElementById("readTimePill");
   if (readPill) readPill.textContent = `⏱ ~${readMins} min • ${wordCount} words`;
 
-  loadChapterVisuals(ch);
+  loadChapterVisuals(baseCh);
   document.getElementById("visualCaption").textContent = isStory ? ch.storyVisualCaption : ch.studyVisualCaption;
 
   document.getElementById("lessonNarrativeBox").innerHTML = sentences.map((s, idx) => `
@@ -1795,9 +1867,11 @@ function renderChapterContent() {
   extrasEl.classList.toggle("hidden", !showExtras);
 
   if (showExtras) {
-    const defs = ch.definitions || [];
-    document.getElementById("definitionsGrid").innerHTML = defs.map((d, dIdx) => {
-      const key = `${window.activeBook.title}-${ch.number}-${d.term}`;
+    const baseDefs = baseCh.definitions || [];
+    const locDefs = ch.definitions || baseDefs;
+    document.getElementById("definitionsGrid").innerHTML = locDefs.map((d, dIdx) => {
+      const canonicalTerm = baseDefs[dIdx]?.term || d.term;
+      const key = `${window.activeBook.title}-${baseCh.number}-${canonicalTerm}`;
       const isMastered = masteredDefs.has(key);
       return `
         <div class="def-card ${isMastered ? "mastered" : ""}" onclick="flipFlashcard(this)">
@@ -1809,7 +1883,7 @@ function renderChapterContent() {
             <div class="def-front-prompt hidden">Tap to reveal definition &amp; example</div>
             <div class="def-answer">
               <div class="def-body">${escapeHtml(d.def)}</div>
-              <div class="def-ex">Example: ${escapeHtml(d.ex)}</div>
+              <div class="def-ex">${escapeHtml(d.ex)}</div>
             </div>
           </div>
           <div class="def-footer">
@@ -1818,10 +1892,10 @@ function renderChapterContent() {
           </div>
         </div>`;
     }).join("");
-    updateMasteryProgress(defs, ch.number);
+    updateMasteryProgress(baseDefs, baseCh.number);
 
-    const masteryPct = getChapterUserMasteryPct(ch, window.activeChapterIdx);
-    requestAnimationFrame(() => drawStudyGraphs(ch, masteryPct));
+    const masteryPct = getChapterUserMasteryPct(baseCh, window.activeChapterIdx);
+    requestAnimationFrame(() => drawStudyGraphs(baseCh, masteryPct));
   }
 
   // Footer Chapter Navigation
@@ -1833,7 +1907,7 @@ function renderChapterContent() {
   if (nextBtn) nextBtn.disabled = window.activeChapterIdx >= total - 1;
   if (posLbl) posLbl.textContent = `Lesson ${window.activeChapterIdx + 1} of ${total}`;
 
-  document.getElementById("audioTrackName").textContent = `Ch. ${ch.number}: ${ch.title}`;
+  document.getElementById("audioTrackName").textContent = `Ch. ${baseCh.number}: ${ch.title}`;
 }
 
 function flipFlashcard(cardEl) {
@@ -1861,9 +1935,10 @@ function updateMasteryProgress(defs, chNum) {
 }
 
 function renderBookStorySummary() {
-  document.getElementById("summaryBookTitle").textContent = `The Story of ${window.activeBook.title}`;
-  document.getElementById("summaryIntroText").textContent = window.activeBook.summaryIntro;
-  const acts = window.activeBook.storyActs || [];
+  const sumView = getLocalizedSummaryView(window.activeBook);
+  document.getElementById("summaryBookTitle").textContent = sumView.headingTitle || `The Story of ${window.activeBook.title}`;
+  document.getElementById("summaryIntroText").textContent = sumView.summaryIntro;
+  const acts = sumView.storyActs || [];
   document.getElementById("storySummaryActs").innerHTML = acts.map((act, idx) => `
     <div class="act-card">
       <div class="act-thumb"><canvas id="actCanvas-${idx}"></canvas></div>
@@ -1881,10 +1956,11 @@ function renderBookStorySummary() {
 }
 
 function renderChapterQuiz() {
-  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
-  if (!ch) return;
-  const qList = ch.quiz || [];
-  const qKey = `${normalizeStr(window.activeBook.title)}-ch-${ch.number}`;
+  const baseCh = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  if (!baseCh) return;
+  const ch = getLocalizedChapterView(baseCh);
+  const qList = ch.quiz || baseCh.quiz || [];
+  const qKey = `${normalizeStr(window.activeBook.title)}-ch-${baseCh.number}`;
   const savedAns = quizAnswersState[qKey] || {};
   const letters = ["A", "B", "C", "D"];
 
@@ -1963,11 +2039,12 @@ function saveNotesList(arr) {
 }
 
 function saveSentenceNote(idx) {
-  const ch = window.activeBook.chapters[window.activeChapterIdx];
+  const baseCh = window.activeBook.chapters[window.activeChapterIdx];
+  const ch = getLocalizedChapterView(baseCh);
   const text = (window.currentMode === "story" ? ch.storyNarrative : ch.studyNarrative)?.[idx];
   if (!text) return;
   const notes = getSavedNotes();
-  notes.unshift({ ch: `Ch. ${ch.number}`, text, date: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
+  notes.unshift({ ch: `Ch. ${baseCh.number} (${window.currentLang.toUpperCase()})`, text, date: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }) });
   saveNotesList(notes);
   if (activeStageTab === "notes") renderNotesTab();
   showToast("📌 Highlight saved to Knowledge Vault!");
@@ -2064,62 +2141,180 @@ function stopAmbientSoundscape() {
 }
 
 function changeAmbientTune() { if (isSpeaking) startAmbientSoundscape(); }
+function changeVoiceEngine(val) {
+  voiceEngineMode = val || "auto";
+  localStorage.setItem("luminaread_voice_engine_v1", voiceEngineMode);
+  loadAvailableVoices();
+  if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); }
+}
 function changeNarratorVoice(uri) { selectedVoiceURI = uri; if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); } }
-function updateSpeechRate(val) { speechRate = parseFloat(val) || 1.0; if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); } }
+function updateSpeechRate(val) {
+  speechRate = parseFloat(val) || 1.0;
+  if (activeCloudAudio) activeCloudAudio.playbackRate = speechRate;
+  else if (isSpeaking) { stopAllAudio(); toggleSpeechPlayback(); }
+}
 function toggleSpeechPlayback() { if (isSpeaking) stopAllAudio(); else speakFromSentence(0); }
 
-function speakFromSentence(startIndex) {
-  if (!("speechSynthesis" in window)) return;
+function shouldUseCloudNeuralTts(langCode) {
+  if (location.protocol === "file:") return false;
+  if (voiceEngineMode === "cloud" || selectedVoiceURI === "__cloud_neural__") return true;
+  if (voiceEngineMode === "device") return false;
+  const matches = getMatchingDeviceVoices(langCode);
+  if (!matches.length) return true;
+  if (langCode !== "en") {
+    const hasHighQualityLocal = matches.some(v => /natural|neural|online|google|microsoft/i.test(v.name));
+    if (!hasHighQualityLocal) return true;
+  }
+  return false;
+}
+
+async function fetchCloudTtsAudioUrl(text, langCode) {
+  const cacheKey = `${langCode}|${window.currentMode}|${text}`;
+  if (clientTtsBlobCache.has(cacheKey)) return clientTtsBlobCache.get(cacheKey);
+  const promise = (async () => {
+    const res = await fetch("/api/tts", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, lang: langCode, mode: window.currentMode })
+    });
+    if (!res.ok) throw new Error(`TTS HTTP ${res.status}`);
+    const data = await res.json();
+    if (!data.audioBase64) throw new Error("Empty TTS payload");
+    const bin = atob(data.audioBase64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const blob = new Blob([bytes], { type: data.mimeType || "audio/wav" });
+    return URL.createObjectURL(blob);
+  })();
+  clientTtsBlobCache.set(cacheKey, promise);
+  promise.catch(() => clientTtsBlobCache.delete(cacheKey));
+  return promise;
+}
+
+function speakWithDeviceFallback(cleanText, langCode, mySession, onDone) {
+  if (!("speechSynthesis" in window)) { stopAllAudio(); return; }
   window.speechSynthesis.cancel();
+  const langInfo = LANG_META[langCode] || LANG_META.en;
+  const utter = new SpeechSynthesisUtterance(cleanText);
+  utter.lang = langInfo.bcp47;
+  const matching = getMatchingDeviceVoices(langCode);
+  const chosenVoice = availableVoices.find(v => v.voiceURI === selectedVoiceURI && (v.lang || "").toLowerCase().startsWith(langInfo.prefix))
+    || matching[0]
+    || (langCode === "ur" ? getMatchingDeviceVoices("hi")[0] : null);
+  if (chosenVoice) utter.voice = chosenVoice;
+  utter.rate = speechRate * (window.currentMode === "story" ? 0.97 : 1.03);
+  utter.pitch = window.currentMode === "story" ? 0.98 : 1.01;
+  utter.onend = () => { if (isSpeaking && ttsSessionId === mySession) onDone(); };
+  utter.onerror = () => { if (ttsSessionId === mySession) stopAllAudio(); };
+  window.speechSynthesis.speak(utter);
+}
+
+async function playSingleUtterance(rawSentence, langCode, mySession, onDone) {
+  const cleanText = prepareSpeechText(rawSentence, langCode);
+  if (!cleanText) { onDone(); return; }
+
+  if (shouldUseCloudNeuralTts(langCode)) {
+    try {
+      const blobUrl = await fetchCloudTtsAudioUrl(cleanText, langCode);
+      if (!isSpeaking || ttsSessionId !== mySession) return;
+      if (activeCloudAudio) {
+        activeCloudAudio.pause();
+        activeCloudAudio = null;
+      }
+      const audio = new Audio(blobUrl);
+      activeCloudAudio = audio;
+      audio.playbackRate = speechRate;
+      audio.onended = () => { if (isSpeaking && ttsSessionId === mySession) onDone(); };
+      audio.onerror = () => speakWithDeviceFallback(cleanText, langCode, mySession, onDone);
+      await audio.play();
+      return;
+    } catch {
+      if (!isSpeaking || ttsSessionId !== mySession) return;
+    }
+  }
+  speakWithDeviceFallback(cleanText, langCode, mySession, onDone);
+}
+
+function speakFromSentence(startIndex) {
+  stopAllAudio();
   if (!availableVoices.length) loadAvailableVoices();
-  const ch = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
-  const sentences = window.currentMode === "story" ? ch.storyNarrative : ch.studyNarrative;
+  const baseCh = window.activeBook.chapters[window.activeChapterIdx] || window.activeBook.chapters[0];
+  const ch = getLocalizedChapterView(baseCh);
+  const sentences = (window.currentMode === "story" ? ch.storyNarrative : ch.studyNarrative) || [];
+  if (!sentences.length) return;
+
+  const langCode = window.currentLang;
+  const mySession = ++ttsSessionId;
   isSpeaking = true;
   updateAudioUiState(true);
   startAmbientSoundscape();
   let idx = startIndex;
 
   function speakNext() {
-    if (!isSpeaking || idx >= sentences.length) { stopAllAudio(); return; }
+    if (!isSpeaking || ttsSessionId !== mySession || idx >= sentences.length) {
+      if (ttsSessionId === mySession) stopAllAudio();
+      return;
+    }
     document.querySelectorAll(".sent").forEach(el => el.classList.remove("speaking"));
     const activeSpan = document.getElementById(`sent-${idx}`);
     if (activeSpan) {
       activeSpan.classList.add("speaking");
       activeSpan.scrollIntoView({ behavior: "smooth", block: "nearest" });
     }
-    const utter = new SpeechSynthesisUtterance(prepareSpeechText(sentences[idx]));
-    const chosenVoice = availableVoices.find(v => v.voiceURI === selectedVoiceURI);
-    if (chosenVoice) utter.voice = chosenVoice;
-    utter.rate = speechRate * (window.currentMode === "story" ? 0.97 : 1.03);
-    utter.pitch = window.currentMode === "story" ? 0.98 : 1.01;
-    utter.onend = () => { idx++; speakNext(); };
-    utter.onerror = () => stopAllAudio();
-    window.speechSynthesis.speak(utter);
+    // Lookahead prefetch next sentence's neural audio while current sentence speaks!
+    if (idx + 1 < sentences.length && shouldUseCloudNeuralTts(langCode)) {
+      const nextClean = prepareSpeechText(sentences[idx + 1], langCode);
+      if (nextClean) fetchCloudTtsAudioUrl(nextClean, langCode).catch(() => {});
+    }
+    playSingleUtterance(sentences[idx], langCode, mySession, () => {
+      idx++;
+      speakNext();
+    });
   }
   speakNext();
 }
 
 function speakFullBookStory() {
-  if (!("speechSynthesis" in window)) return;
-  window.speechSynthesis.cancel();
+  stopAllAudio();
   if (!availableVoices.length) loadAvailableVoices();
+  const sumView = getLocalizedSummaryView(window.activeBook);
+  const segments = [
+    sumView.summaryIntro,
+    ...(sumView.storyActs || []).map(a => `${a.act}. ${a.title}. ${a.story}`)
+  ].filter(Boolean);
+  if (!segments.length) return;
+
+  const langCode = window.currentLang;
+  const mySession = ++ttsSessionId;
   isSpeaking = true;
   updateAudioUiState(true);
   startAmbientSoundscape();
-  const rawScript = [
-    window.activeBook.summaryIntro,
-    ...(window.activeBook.storyActs || []).map(a => `${a.act}. ${a.title}. ${a.story}`)
-  ].join(". ");
-  const utter = new SpeechSynthesisUtterance(prepareSpeechText(rawScript));
-  const chosenVoice = availableVoices.find(v => v.voiceURI === selectedVoiceURI);
-  if (chosenVoice) utter.voice = chosenVoice;
-  utter.rate = speechRate * 0.97;
-  utter.onend = () => stopAllAudio();
-  window.speechSynthesis.speak(utter);
+  let idx = 0;
+
+  function nextSeg() {
+    if (!isSpeaking || ttsSessionId !== mySession || idx >= segments.length) {
+      if (ttsSessionId === mySession) stopAllAudio();
+      return;
+    }
+    if (idx + 1 < segments.length && shouldUseCloudNeuralTts(langCode)) {
+      const nextClean = prepareSpeechText(segments[idx + 1], langCode);
+      if (nextClean) fetchCloudTtsAudioUrl(nextClean, langCode).catch(() => {});
+    }
+    playSingleUtterance(segments[idx], langCode, mySession, () => {
+      idx++;
+      nextSeg();
+    });
+  }
+  nextSeg();
 }
 
 function stopAllAudio() {
   isSpeaking = false;
+  ttsSessionId++;
+  if (activeCloudAudio) {
+    try { activeCloudAudio.pause(); activeCloudAudio.currentTime = 0; } catch {}
+    activeCloudAudio = null;
+  }
   if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   stopAmbientSoundscape();
   document.querySelectorAll(".sent").forEach(el => el.classList.remove("speaking"));
@@ -2255,7 +2450,9 @@ async function loadBookFromUserShelf(idx) {
   stopAllAudio();
   renderTopTrendingCarousel();
   showToast(`📖 Opened "${window.activeBook.title}"`);
-  if (chapterNeedsAI(window.activeBook.chapters[0])) {
+  if (window.currentLang !== "en") {
+    ensureChapterTranslated(window.activeBook.chapters[0], window.currentLang);
+  } else if (chapterNeedsAI(window.activeBook.chapters[0])) {
     generateChapterWithAI(window.activeBook.chapters[0]);
   } else {
     scheduleNextChapterPrefetch();
@@ -2307,6 +2504,7 @@ function renderUserBookshelf() {
    ========================================================================== */
 window.addEventListener("DOMContentLoaded", async () => {
   applyFontSizeClass();
+  applyLanguageUiState();
   updateUsageTrackerUi();
   loadAvailableVoices();
 
@@ -2343,12 +2541,15 @@ window.addEventListener("DOMContentLoaded", async () => {
     window.activeBook = dbBook || savedShelf[0];
   }
 
+  hydrateStarterTranslations(window.activeBook);
   renderTopTrendingCarousel();
   renderBookWorkspace();
   renderUserBookshelf();
 
   const initialChapter = window.activeBook.chapters[window.activeChapterIdx];
-  if (initialChapter && chapterNeedsAI(initialChapter)) {
+  if (window.currentLang !== "en" && initialChapter) {
+    ensureChapterTranslated(initialChapter, window.currentLang);
+  } else if (initialChapter && chapterNeedsAI(initialChapter)) {
     generateChapterWithAI(initialChapter);
   } else {
     scheduleNextChapterPrefetch();
@@ -2383,3 +2584,435 @@ window.addEventListener("DOMContentLoaded", async () => {
     if (e.key.toLowerCase() === "m") setAppMode(window.currentMode === "story" ? "study" : "story");
   });
 });
+
+
+/* ==========================================================================
+   8. MULTILINGUAL TEXT & NEURAL VOICE ENGINE (URDU, HINDI, TURKISH)
+   ========================================================================== */
+const STARTER_CH1_TRANSLATIONS = {
+  ur: {
+    title: "روزانہ 1% معمولی تبدیلیوں کی حیرت انگیز طاقت",
+    storyVisualCaption: "اسٹوڈیو منظر: پوشیدہ صلاحیت کی سطح سے گزر کر مرکب ترقی کا سفر۔",
+    studyVisualCaption: "سسٹمز بلیو پرنٹ: 1% معمولی بہتری ← پوشیدہ ذخیرہ ← غیر معمولی نتائج۔",
+    storyNarrative: [
+      "2003 میں برطانوی سائیکلنگ ٹیم ایک صدی سے معمولی کارکردگی کا شکار تھی اور سو سال میں صرف ایک گولڈ میڈل جیت سکی تھی۔",
+      "پھر ڈیو بریلزفورڈ نے ’معمولی فوائد کے مجموعے‘ کا خاموش فلسفہ متعارف کرایا: ہر چھوٹے حصے کو الگ کریں اور اس میں صرف ایک فیصد بہتری لائیں۔",
+      "انہوں نے سائیکل کی سیٹیں بہتر کیں، ٹائروں کی گرفت مضبوط کی اور کھلاڑیوں کو بیماری سے بچنے کے لیے ہاتھ دھونے تک کے بہترین طریقے سکھائے۔",
+      "محض پانچ سال بعد بیجنگ اولمپکس میں برطانوی سائیکلسٹوں نے ساٹھ فیصد گولڈ میڈلز جیت کر دنیا کو حیران کر دیا۔",
+      "جیسے ٹھنڈے کمرے میں رکھا برف کا ٹکڑا 32 ڈگری پر پہنچتے ہی اچانک پگھلنے لگتا ہے، آپ کی روزمرہ عادتیں پوشیدہ صلاحیت جمع کرتی رہتی ہیں۔"
+    ],
+    studyNarrative: [
+      "بنیادی اصول: انسانی رویوں کے نتائج لکیری نہیں بلکہ مرکب مساوات Vf = V0(1 + r)^t کے مطابق بڑھتے ہیں۔",
+      "روزانہ صرف 1% بہتری سال بھر میں آپ کی صلاحیت کو 37.78 گنا بڑھا دیتی ہے، جبکہ 1% بگاڑ صلاحیت کو تقریباً صفر کے قریب لے آتا ہے۔",
+      "پوشیدہ صلاحیت کی سطح (Plateau of Latent Potential) محنت اور ظاہری نتائج کے درمیانی وقفے کو ظاہر کرتی ہے جسے اکثر لوگ مایوسی کی وادی میں ناکامی سمجھ لیتے ہیں۔",
+      "اہداف بمقابلہ نظام (Systems vs. Goals): اہداف صرف منزل بتاتے ہیں جبکہ مضبوط نظام وہ روزمرہ عمل ہے جو کامیابی کو یقینی بناتا ہے۔"
+    ],
+    storyMoral: "برف کا ٹکڑا 28، 30 اور 31 ڈگری پر نہیں پگھلتا مگر کوئی حرارت ضائع نہیں ہوتی—32 ڈگری پر صرف ایک درجہ تبدیلی انقلاب لے آتی ہے۔",
+    studyTakeaway: "صرف اہداف پر نظر رکھنے کے بجائے اپنے روزمرہ نظام (System) کو بہتر بنائیں؛ صبر سے ابتدائی وقفہ گزارنا مرکب کامیابی کی کنجی ہے۔",
+    storyCharacters: ["ڈیو بریلزفورڈ (نظام کا معمار)", "برطانوی سائیکلنگ ٹیم (عزم کی علامت)", "32 ڈگری برف کا ٹکڑا (تبدیلی کی دہلیز)"],
+    storyNextBridge: "جب آپ 1% بہتری کی طاقت سمجھ لیتے ہیں تو اگلا باب بتاتا ہے کہ اپنی شناخت بدلنا عادتوں کو مستقل بنانے کا سب سے تیز راستہ کیوں ہے۔",
+    chapterSummary: "روزانہ 1% چھوٹی تبدیلیاں وقت کے ساتھ غیر معمولی مرکب نتائج دیتی ہیں، اگرچہ شروعات میں نتائج مایوسی کی وادی میں چھپے رہتے ہیں۔ پائیدار کامیابی اہداف کے بجائے مضبوط روزمرہ نظام بنانے سے ملتی ہے۔",
+    pointsToRemember: [
+      "سال بھر روزانہ 1% بہتری آپ کو 37.78 گنا بہتر بناتی ہے۔",
+      "بڑی کامیابی اچانک نہیں بلکہ پچھلے بے شمار چھوٹے اقدامات کا نتیجہ ہوتی ہے۔",
+      "جیتنے اور ہارنے والوں کے اہداف یکساں ہوتے ہیں—فرق ان کے روزمرہ نظام کا ہوتا ہے۔",
+      "مایوسی کی وادی (Valley of Disappointment) میں اپنے عمل پر بھروسہ رکھیں۔"
+    ],
+    topicsCovered: ["معمولی فوائد (Marginal Gains)", "مرکب ترقی", "پوشیدہ صلاحیت کی سطح", "نظام بمقابلہ اہداف"],
+    definitions: [
+      { term: "معمولی فوائد کا مجموعہ (Marginal Gains)", cat: "بنیادی اصول", def: "کسی بڑے عمل کے ہر چھوٹے حصے میں 1% بہتری لا کر مجموعی طور پر غیر معمولی برتری حاصل کرنا۔", ex: "مثال: نیند، خوراک اور مشق کے ہر پہلو کو تھوڑا تھوڑا بہتر بنانا۔" },
+      { term: "پوشیدہ صلاحیت کی سطح (Latent Plateau)", cat: "سسٹم ڈائنامکس", def: "وہ مرحلہ جہاں مسلسل محنت اندرونی طور پر جمع ہوتی رہتی ہے اور پھر اچانک بڑی کامیابی کی صورت میں ظاہر ہوتی ہے۔", ex: "مثال: بانس کا پودا پانچ سال زمین کے نیچے جڑیں مضبوط کرتا ہے اور پھر چھ ہفتوں میں 90 فٹ بڑھ جاتا ہے۔" },
+      { term: "مایوسی کی وادی (Valley of Disappointment)", cat: "ذہنی رجحان", def: "عادت کے ابتدائی دنوں میں انسانی توقعات اور مرکب حقیقت کے درمیان حوصلہ شکن خلا۔", ex: "مثال: تین ہفتے ورزش کے بعد فوری نتیجہ نہ دیکھ کر ہمت ہار دینا۔" }
+    ],
+    quiz: [
+      { q: "زیادہ تر لوگ چند ہفتوں میں اچھی عادتیں کیوں چھوڑ دیتے ہیں؟", options: ["وہ فوری لکیری نتائج کی توقع رکھتے ہیں اور مایوسی کی وادی میں ہمت ہار دیتے ہیں", "1% تبدیلیاں ریاضیاتی طور پر بے اثر ہو جاتی ہیں", "اہداف روزمرہ نظام سے زیادہ اہم ہوتے ہیں"], answer: 0, explanation: "مرکب ترقی ابتدا میں آہستہ نظر آتی ہے جس سے لوگ وقت سے پہلے رک جاتے ہیں۔" },
+      { q: "جیمز کلیئر کے مطابق اہداف اور نظام (Systems) میں بنیادی فرق کیا ہے؟", options: ["اہداف وہ نتائج ہیں جو آپ چاہتے ہیں، جبکہ نظام وہ روزمرہ عمل ہے جو ان نتائج تک پہنچاتا ہے", "اہداف مستقل اور نظام عارضی ہوتے ہیں", "دونوں میں کوئی عملی فرق نہیں"], answer: 0, explanation: "روزمرہ نظام درست کرنے سے نتائج خود بخود بہتر ہو جاتے ہیں۔" },
+      { q: "روزانہ 1% بہتری 365 دنوں میں ریاضیاتی طور پر کتنی ترقی دیتی ہے؟", options: ["3.65 گنا", "37.78 گنا", "12 گنا"], answer: 1, explanation: "1.01 کی طاقت 365 کا جواب 37.78 بنتا ہے۔" }
+    ]
+  },
+  hi: {
+    title: "रोज़ाना 1% छोटे बदलावों की अद्भुत शक्ति",
+    storyVisualCaption: "स्टूडियो दृश्य: सुप्त क्षमता के पठार को पार कर चक्रवृद्धि विकास की यात्रा।",
+    studyVisualCaption: "सिस्टम्स ब्लूप्रिंट: 1% सूक्ष्म सुधार → सुप्त संचय → घातीय परिणाम।",
+    storyNarrative: [
+      "2003 में ब्रिटिश साइक्लिंग टीम लगभग एक सदी से साधारण प्रदर्शन से जूझ रही थी और सौ वर्षों में केवल एक स्वर्ण पदक जीत पाई थी।",
+      "तब डेव ब्रेल्सफोर्ड ने 'सूक्ष्म लाभों के संचय' का शांत दर्शन पेश किया: साइकिल चलाने से जुड़े हर छोटे हिस्से को अलग करें और उसमें मात्र एक प्रतिशत सुधार करें।",
+      "उन्होंने सीटों को नया रूप दिया, टायरों की पकड़ बढ़ाई और खिलाड़ियों को संक्रमण से बचने के लिए हाथ धोने की सही तकनीक भी सिखाई।",
+      "केवल पाँच वर्ष बाद बीजिंग ओलंपिक में ब्रिटिश साइकिल चालकों ने 60 प्रतिशत स्वर्ण पदक जीतकर इतिहास रच दिया।",
+      "जैसे ठंडे कमरे में रखा बर्फ़ का टुकड़ा 32 डिग्री पर पहुँचते ही अचानक पिघल पड़ता है, आपकी दैनिक आदतें अदृश्य ऊर्जा संचित करती रहती हैं।"
+    ],
+    studyNarrative: [
+      "मूल सिद्धांत: व्यवहारिक परिणाम रैखिक नहीं बल्कि चक्रवृद्धि सूत्र Vf = V0(1 + r)^t के अनुसार बढ़ते हैं।",
+      "प्रतिदिन 1% सुधार (1.01^365 = 37.78) एक वर्ष में क्षमता को 37.8 गुना बढ़ा देता है, जबकि 1% गिरावट उसे लगभग शून्य कर देती है।",
+      "सुप्त क्षमता का पठार (Plateau of Latent Potential) प्रयास और दृश्य परिणाम के बीच के विलंब को दर्शाता है, जिसे अक्सर निराशा की घाटी में विफलता समझ लिया जाता है।",
+      "प्रणाली बनाम लक्ष्य (Systems vs. Goals): लक्ष्य केवल वांछित परिणाम बताते हैं, जबकि प्रणालियाँ वे सतत प्रक्रियाएँ हैं जो परिणाम उत्पन्न करती हैं।"
+    ],
+    storyMoral: "बर्फ़ का टुकड़ा 28, 30 और 31 डिग्री पर नहीं पिघलता, पर कोई ऊर्जा व्यर्थ नहीं जाती—32 डिग्री का एक छोटा बदलाव बहाव शुरू कर देता है।",
+    studyTakeaway: "केवल लक्ष्यों के बजाय दैनिक प्रणाली (System) को अनुकूलित करें; शुरुआती विलंब चरण को पार करना ही चक्रवृद्धि सफलता का रहस्य है।",
+    storyCharacters: ["डेव ब्रेल्सफोर्ड (प्रणाली वास्तुकार)", "ब्रिटिश साइक्लिंग टीम (चुनौती विजेता)", "32°F बर्फ़ का टुकड़ा (दहलीज़ रूपक)"],
+    storyNextBridge: "जब आप 1% सुधार की शक्ति देख लेते हैं, तो अगला अध्याय बताता है कि अपनी पहचान बदलना आदतों को स्थायी बनाने का सबसे तेज़ तरीका क्यों है।",
+    chapterSummary: "रोज़ाना 1% छोटे सुधार समय के साथ असाधारण चक्रवृद्धि परिणाम देते हैं, भले ही शुरुआती प्रगति निराशा की घाटी में छिपी रहे। स्थायी सफलता लक्ष्यों के बजाय मज़बूत दैनिक प्रणालियों से मिलती है।",
+    pointsToRemember: [
+      "365 दिनों तक प्रतिदिन 1% बेहतर होना आपको 37.78 गुना बेहतर बनाता है।",
+      "बड़ी सफलताएँ अचानक नहीं, बल्कि पिछले कई छोटे प्रयासों के दहलीज़ पार करने से मिलती हैं।",
+      "विजेताओं और हारने वालों के लक्ष्य समान होते हैं—अंतर उनकी दैनिक प्रणाली का होता है।",
+      "निराशा की घाटी (Valley of Disappointment) में अपनी प्रक्रिया पर विश्वास बनाए रखें।"
+    ],
+    topicsCovered: ["सूक्ष्म लाभ (Marginal Gains)", "चक्रवृद्धि वक्र", "सुप्त क्षमता का पठार", "प्रणाली बनाम लक्ष्य"],
+    definitions: [
+      { term: "सूक्ष्म लाभों का संचय (Marginal Gains)", cat: "मूल सिद्धांत", def: "किसी प्रक्रिया के हर सूक्ष्म घटक को अलग कर उसमें 1% सुधार करना ताकि संचयी घातीय लाभ मिल सके।", ex: "उदाहरण: नींद, पोषण और अभ्यास के हर छोटे हिस्से को थोड़ा-थोड़ा सुधारना।" },
+      { term: "सुप्त क्षमता का पठार (Latent Plateau)", cat: "सिस्टम डायनेमिक्स", def: "वह चरण जहाँ संचित प्रयास दृश्य सफलता दिखाने से पहले अदृश्य रूप से ऊर्जा जमा करता है।", ex: "उदाहरण: बाँस का पौधा 5 साल ज़मीन के नीचे जड़ें फैलाता है और फिर 6 हफ़्तों में 90 फीट बढ़ जाता है।" },
+      { term: "निराशा की घाटी (Valley of Disappointment)", cat: "संज्ञानात्मक पूर्वाग्रह", def: "आदत के शुरुआती चरण में रैखिक अपेक्षाओं और चक्रवृद्धि वास्तविकता के बीच का निराशाजनक अंतर।", ex: "उदाहरण: तीन सप्ताह जिम जाने के बाद तुरंत बदलाव न दिखने पर अभ्यास छोड़ देना।" }
+    ],
+    quiz: [
+      { q: "अधिकांश लोग शुरुआती कुछ हफ़्तों में ही अच्छी आदतें क्यों छोड़ देते हैं?", options: ["वे रैखिक प्रगति की उम्मीद करते हैं और निराशा की घाटी में हतोत्साहित हो जाते हैं", "1% सुधार समय के साथ आपस में कट जाते हैं", "लक्ष्य दैनिक प्रणालियों से अधिक महत्वपूर्ण होते हैं"], answer: 0, explanation: "चक्रवृद्धि विकास शुरू में धीमा दिखता है, जिससे लोग दहलीज़ पार करने से पहले ही रुक जाते हैं।" },
+      { q: "जेम्स क्लियर के अनुसार लक्ष्य और प्रणाली (Systems) में मुख्य अंतर क्या है?", options: ["लक्ष्य वे परिणाम हैं जो आप चाहते हैं; प्रणाली वह दैनिक प्रक्रिया है जो उन परिणामों को जन्म देती है", "लक्ष्य स्थायी हैं और प्रणाली एक बार की घटना", "प्रणाली में फीडबैक की आवश्यकता नहीं होती"], answer: 0, explanation: "दैनिक प्रक्रिया को सुधारने से परिणाम स्वतः सुधर जाते हैं।" },
+      { q: "गणितीय रूप से 365 दिनों तक प्रतिदिन 1% सुधार किसके बराबर होता है?", options: ["3.65 गुना", "37.78 गुना", "12.0 गुना"], answer: 1, explanation: "1.01 की घात 365 का मान 37.78 होता है।" }
+    ]
+  },
+  tr: {
+    title: "Küçük %1'lik Değişimlerin Şaşırtıcı Gücü",
+    storyVisualCaption: "Stüdyo Sahnesi: Gizli Potansiyel Platosunu aşarak bileşik büyüme yolculuğu.",
+    studyVisualCaption: "Sistem Şeması: %1 Marjinal Kazançlar → Gizli Eşik → Üstel Çıktı Döngüsü.",
+    storyNarrative: [
+      "2003 yılında İngiliz Bisiklet Takımı neredeyse bir asır boyunca sıradanlığa mahkûm olmuş, yüz yılda yalnızca tek bir altın madalya kazanabilmişti.",
+      "Ardından Dave Brailsford 'marjinal kazançların birikimi' adlı sessiz bir felsefeyle geldi: bisiklet sürmeyle ilgili her küçük parçayı ayır ve her birini yalnızca yüzde bir geliştir.",
+      "Seleleri yeniden tasarladılar, lastik tutuşunu artırdılar ve sporculara soğuk algınlığından korunmaları için en doğru el yıkama yöntemlerini bile öğrettiler.",
+      "Tek başına hiçbir dokunuş kahramanca görünmüyordu; ancak yalnızca beş yıl sonra Pekin Olimpiyatları'nda İngiliz bisikletçiler tüm altın madalyaların yüzde altmışını topladı.",
+      "Soğuk bir odada durup 32 fahrenhaytta aniden erimeye başlayan bir buz küpü gibi, günlük alışkanlıklarınız da Gizli Potansiyel Platosunu aşana dek görünmez bir güç biriktirir."
+    ],
+    studyNarrative: [
+      "Temel İlke: Davranışsal sonuçlar doğrusal değil, Vf = V0(1 + r)^t denklemiyle yönetilen üstel bir bileşik yörünge izler.",
+      "Günlük %1'lik bir gelişim (1.01^365 = 37.78) bir yılda kapasiteyi 37,8 kat artırırken, günlük %1'lik gerileme performansı neredeyse sıfıra indirir.",
+      "Gizli Potansiyel Platosu (Plateau of Latent Potential), çaba ile gözlemlenebilir sonuç arasındaki faz gecikmesini tanımlar ve Hayal Kırıklığı Vadisi'nde sıklıkla başarısızlık sanılır.",
+      "Sistemler ve Hedefler: Hedefler arzulanan statik sonuçları belirlerken, Sistemler bu sonuçları sürekli üreten geri bildirim döngülerini kurar."
+    ],
+    storyMoral: "Bir buz küpü 28, 30 ve 31 derecede erimez ama hiçbir ısı boşa gitmemiştir; 32 derecedeki tek bir derecelik artış tüm çözülmeyi başlatır.",
+    studyTakeaway: "Statik hedefler yerine günlük sistem verimliliğini optimize edin; doğrusal olmayan gecikme evresini sabırla aşmak üstel büyümeyi açığa çıkarır.",
+    storyCharacters: ["Dave Brailsford (Sistem Mimarı)", "İngiliz Bisiklet Takımı (Azimli Meydan Okuyanlar)", "Erime Eşiğindeki Buz Küpü (Eşik Metaforu)"],
+    storyNextBridge: "Küçük %1'lik adımların nasıl bileşik büyüdüğünü gördükten sonra, 2. Bölüm alışkanlıkları kalıcı kılmanın en hızlı yolunun neden kimliğinizi değiştirmek olduğunu açıklıyor.",
+    chapterSummary: "Günlük %1'lik küçük iyileştirmeler zamanla üstel olarak büyür, ancak ilk sonuçlar Hayal Kırıklığı Vadisi'nde gizlenir. Kalıcı ustalık hedeflere takılmaktan değil, güvenilir günlük sistemler kurmaktan geçer.",
+    pointsToRemember: [
+      "365 gün boyunca her gün %1 daha iyi olmak sizi 37,78 kat geliştirir.",
+      "Büyük kırılma anları, kritik eşiği aşan sayısız küçük eylemin gecikmeli hasadıdır.",
+      "Kazananlar ve kaybedenler aynı hedefleri paylaşır; farkı yaratan günlük sistemlerdir.",
+      "Hayal Kırıklığı Vadisi'nde sürecinize güvenerek istikrarı koruyun."
+    ],
+    topicsCovered: ["Marjinal Kazançlar", "Bileşik Eğriler", "Gizli Potansiyel Platosu", "Sistemler ve Hedefler"],
+    definitions: [
+      { term: "Marjinal Kazançların Birikimi (Marginal Gains)", cat: "Temel İlke", def: "Bir sürecin her mikro bileşenini ayırıp her birini %1 geliştirerek kümülatif üstel avantaj sağlama.", ex: "Örnek: Uyku kalitesi, beslenme ve antrenman detaylarını aynı anda %1 iyileştirmek." },
+      { term: "Gizli Potansiyel Platosu (Latent Plateau)", cat: "Sistem Dinamiği", def: "Biriken çabanın görünür bir sıçrama yaratmadan önce enerjiyi görünmez biçimde depoladığı eşik evresi.", ex: "Örnek: Bambunun 5 yıl toprak altında kök salıp ardından 6 haftada 27 metre uzaması." },
+      { term: "Hayal Kırıklığı Vadisi (Valley of Disappointment)", cat: "Bilişsel Yanılgı", def: "Alışkanlığın ilk aşamalarında doğrusal beklentiler ile üstel gerçeklik arasındaki moral bozucu boşluk.", ex: "Örnek: Üç haftalık spordan sonra hemen görsel fark görmeyip bırakmak." }
+    ],
+    quiz: [
+      { q: "İnsanların çoğu verimli alışkanlıkları neden ilk birkaç hafta içinde bırakır?", options: ["İlerlemenin doğrusal olacağını sanıp Hayal Kırıklığı Vadisi'nde cesaretlerini kaybederler", "%1'lik gelişmeler zamanla birbirini sıfırlar", "Hedefler günlük sistemlerden daha önemlidir"], answer: 0, explanation: "Bileşik büyüme başta yatay seyreder ve doğrusal beklentinin altında görünür." },
+      { q: "James Clear'a göre Hedefler ile Sistemler arasındaki temel fark nedir?", options: ["Hedefler ulaşmak istediğiniz sonuçlardır; Sistemler o sonuçlara götüren günlük süreçlerdir", "Hedefler kalıcı, sistemler geçicidir", "Sistemler geri bildirim gerektirmez"], answer: 0, explanation: "Günlük sistemi iyileştirdiğinizde sonuçlar kendiliğinden düzelir." },
+      { q: "365 gün boyunca her gün %1 gelişmek matematiksel olarak neye eşittir?", options: ["3,65 kat", "37,78 kat", "12,0 kat"], answer: 1, explanation: "1,01 üzeri 365 işlemi 37,78 sonucunu verir." }
+    ]
+  }
+};
+
+function hydrateStarterTranslations(book) {
+  if (!book || !Array.isArray(book.chapters)) return;
+  if (normalizeStr(book.title).includes("atomic habits") && book.chapters[0]) {
+    if (!book.chapters[0].translations) {
+      book.chapters[0].translations = JSON.parse(JSON.stringify(STARTER_CH1_TRANSLATIONS));
+    }
+  }
+}
+
+function getLocalizedChapterView(ch) {
+  if (!ch || window.currentLang === "en") return ch;
+  const tr = ch.translations?.[window.currentLang];
+  if (!tr) return ch;
+  return { ...ch, ...tr };
+}
+
+function getLocalizedSummaryView(book) {
+  if (!book) return { summaryIntro: "", storyActs: [] };
+  if (window.currentLang === "en") {
+    return {
+      headingTitle: `The Story of ${book.title}`,
+      summaryIntro: book.summaryIntro,
+      storyActs: book.storyActs
+    };
+  }
+  const tr = book.summaryTranslations?.[window.currentLang];
+  if (!tr) {
+    return {
+      headingTitle: `${book.title}`,
+      summaryIntro: book.summaryIntro,
+      storyActs: book.storyActs
+    };
+  }
+  return {
+    headingTitle: tr.headingTitle || book.title,
+    summaryIntro: tr.summaryIntro || book.summaryIntro,
+    storyActs: Array.isArray(tr.storyActs) && tr.storyActs.length ? tr.storyActs : book.storyActs
+  };
+}
+
+function applyLanguageUiState() {
+  const lang = window.currentLang || "en";
+  document.body.classList.toggle("lang-ur", lang === "ur");
+  document.body.classList.toggle("lang-hi", lang === "hi");
+  document.body.classList.toggle("lang-tr", lang === "tr");
+
+  const langSel = document.getElementById("langSelect");
+  if (langSel) langSel.value = lang;
+
+  const veSel = document.getElementById("voiceEngineSelect");
+  if (veSel) veSel.value = voiceEngineMode;
+}
+
+async function setAppLanguage(lang) {
+  if (!LANG_META[lang]) lang = "en";
+  window.currentLang = lang;
+  localStorage.setItem("luminaread_lang_v1", lang);
+  stopAllAudio();
+  applyLanguageUiState();
+  loadAvailableVoices();
+  hydrateStarterTranslations(window.activeBook);
+
+  const info = LANG_META[lang];
+  showToast(`🌐 Language: ${info.nativeName} (${info.name})`);
+  renderBookWorkspace();
+
+  if (lang !== "en") {
+    const ch = window.activeBook?.chapters?.[window.activeChapterIdx];
+    if (ch) await ensureChapterTranslated(ch, lang);
+    if (activeStageTab === "summary") await ensureSummaryTranslated(window.activeBook, lang);
+  }
+}
+
+const CHAPTER_TRANSLATION_SCHEMA = {
+  type: "object",
+  properties: {
+    title: { type: "string" },
+    storyNarrative: { type: "array", items: { type: "string" } },
+    studyNarrative: { type: "array", items: { type: "string" } },
+    storyMoral: { type: "string" },
+    studyTakeaway: { type: "string" },
+    storyCharacters: { type: "array", items: { type: "string" } },
+    storyNextBridge: { type: "string" },
+    chapterSummary: { type: "string" },
+    pointsToRemember: { type: "array", items: { type: "string" } },
+    topicsCovered: { type: "array", items: { type: "string" } },
+    definitions: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          term: { type: "string" },
+          cat: { type: "string" },
+          def: { type: "string" },
+          ex: { type: "string" }
+        },
+        required: ["term", "cat", "def", "ex"]
+      }
+    },
+    quiz: {
+      type: "array",
+      items: {
+        type: "object",
+        properties: {
+          q: { type: "string" },
+          options: { type: "array", items: { type: "string" } },
+          answer: { type: "integer" },
+          explanation: { type: "string" }
+        },
+        required: ["q", "options", "answer", "explanation"]
+      }
+    }
+  },
+  required: [
+    "title", "storyNarrative", "studyNarrative", "storyMoral", "studyTakeaway",
+    "storyCharacters", "storyNextBridge", "chapterSummary", "pointsToRemember",
+    "topicsCovered", "definitions", "quiz"
+  ]
+};
+
+async function translateChapterViaFallbackEndpoint(ch, lang) {
+  const flat = [
+    ch.title || "",
+    ...(ch.storyNarrative || []),
+    ...(ch.studyNarrative || []),
+    ch.storyMoral || "",
+    ch.studyTakeaway || "",
+    ch.chapterSummary || "",
+    ch.storyNextBridge || "",
+    ...(ch.pointsToRemember || [])
+  ];
+  const res = await fetch("/api/tts", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ action: "translate_fallback", targetLang: lang, texts: flat })
+  });
+  if (!res.ok) throw new Error("Fallback translation failed");
+  const data = await res.json();
+  const arr = data.translated || [];
+  let ptr = 0;
+  const take = () => arr[ptr++] || "";
+  const takeN = (n) => { const out = []; for (let i = 0; i < n; i++) out.push(take()); return out.filter(Boolean); };
+
+  const sLen = (ch.storyNarrative || []).length;
+  const stLen = (ch.studyNarrative || []).length;
+  const ptLen = (ch.pointsToRemember || []).length;
+
+  return {
+    title: take() || ch.title,
+    storyNarrative: takeN(sLen),
+    studyNarrative: takeN(stLen),
+    storyMoral: take() || ch.storyMoral,
+    studyTakeaway: take() || ch.studyTakeaway,
+    chapterSummary: take() || ch.chapterSummary,
+    storyNextBridge: take() || ch.storyNextBridge,
+    pointsToRemember: takeN(ptLen)
+  };
+}
+
+async function ensureChapterTranslated(ch, lang) {
+  if (!ch || lang === "en" || !LANG_META[lang]) return;
+  hydrateStarterTranslations(window.activeBook);
+  if (ch.translations?.[lang]?.storyNarrative?.length) return;
+
+  const bookRef = window.activeBook;
+  const key = `${normalizeStr(bookRef.title)}-ch-${ch.number}-tr-${lang}`;
+  if (inFlightTranslations.has(key)) return inFlightTranslations.get(key);
+
+  const info = LANG_META[lang];
+  const banner = document.getElementById("aiStatusBanner");
+  const statusText = document.getElementById("aiBannerText");
+  const telemetryEl = document.getElementById("aiTelemetryBadge");
+
+  if (bookRef.chapters[window.activeChapterIdx] === ch) {
+    banner?.classList.remove("hidden");
+    banner?.classList.add("generating");
+    telemetryEl?.classList.add("hidden");
+    if (statusText) statusText.textContent = `🌐 Translating Chapter ${ch.number} into ${info.nativeName} (${info.name})...`;
+  }
+
+  const payloadToTranslate = {
+    title: ch.title,
+    storyNarrative: ch.storyNarrative,
+    studyNarrative: ch.studyNarrative,
+    storyMoral: ch.storyMoral,
+    studyTakeaway: ch.studyTakeaway,
+    storyCharacters: ch.storyCharacters,
+    storyNextBridge: ch.storyNextBridge,
+    chapterSummary: ch.chapterSummary,
+    pointsToRemember: ch.pointsToRemember,
+    topicsCovered: ch.topicsCovered,
+    definitions: ch.definitions,
+    quiz: ch.quiz
+  };
+
+  const scriptHint = lang === "ur"
+    ? "authentic Urdu script (اردو), keeping key English study terms in parentheses inside definitions"
+    : lang === "hi"
+      ? "natural Hindi Devanagari script (हिंदी), keeping key English study terms in parentheses inside definitions"
+      : "natural, fluent Turkish (Türkçe), keeping key English study terms in parentheses where helpful";
+
+  const prompt = `Translate this book chapter lesson into ${scriptHint}. Preserve exact array lengths and quiz answer integer indices. Return ONLY valid JSON.
+Source JSON:
+${JSON.stringify(payloadToTranslate)}`;
+
+  const task = (async () => {
+    const t0 = performance.now();
+    try {
+      let translatedObj = null;
+      try {
+        const res = await callConfiguredLLM(prompt, CHAPTER_TRANSLATION_SCHEMA, { maxOutputTokens: 3400 });
+        translatedObj = JSON.parse(res.text.replace(/```json|```/g, "").trim());
+      } catch {
+        translatedObj = await translateChapterViaFallbackEndpoint(ch, lang);
+      }
+
+      if (translatedObj) {
+        if (!ch.translations) ch.translations = {};
+        ch.translations[lang] = translatedObj;
+        saveBookToUserShelf(bookRef);
+
+        if (window.activeBook === bookRef && bookRef.chapters[window.activeChapterIdx] === ch) {
+          const sec = ((performance.now() - t0) / 1000).toFixed(1);
+          banner?.classList.remove("generating");
+          if (statusText) statusText.textContent = `🌐 Translated to ${info.nativeName} (${info.name}) • Voice Narration Ready`;
+          if (telemetryEl) {
+            telemetryEl.textContent = `⚡ ${sec}s`;
+            telemetryEl.classList.remove("hidden");
+          }
+          renderBookWorkspace();
+        } else {
+          renderChapterListOnly();
+        }
+      }
+    } catch (err) {
+      banner?.classList.remove("generating");
+      if (statusText) statusText.textContent = `⚠️ Translation unavailable (${err.message})`;
+    } finally {
+      inFlightTranslations.delete(key);
+    }
+  })();
+
+  inFlightTranslations.set(key, task);
+  return task;
+}
+
+async function ensureSummaryTranslated(book, lang) {
+  if (!book || lang === "en" || !LANG_META[lang]) return;
+  if (book.summaryTranslations?.[lang]?.storyActs?.length) return;
+
+  const info = LANG_META[lang];
+  const key = `${normalizeStr(book.title)}-sum-tr-${lang}`;
+  if (inFlightTranslations.has(key)) return inFlightTranslations.get(key);
+
+  const prompt = `Translate this 4-Act Book Story Summary into fluent ${info.name} (${info.nativeName}). Return ONLY valid JSON:
+{
+  "headingTitle": "Translated title for 'The Story of ${book.title}'",
+  "summaryIntro": "Translated summaryIntro",
+  "storyActs": [{"act": "...", "title": "...", "story": "..."}]
+}
+Source:
+${JSON.stringify({ summaryIntro: book.summaryIntro, storyActs: book.storyActs })}`;
+
+  const task = (async () => {
+    try {
+      const res = await callConfiguredLLM(prompt, null, { maxOutputTokens: 1800 });
+      const parsed = JSON.parse(res.text.replace(/```json|```/g, "").trim());
+      if (!book.summaryTranslations) book.summaryTranslations = {};
+      book.summaryTranslations[lang] = parsed;
+      saveBookToUserShelf(book);
+      if (window.activeBook === book && activeStageTab === "summary") {
+        renderBookStorySummary();
+      }
+    } catch {
+      // Fallback via /api/tts translate_fallback
+      try {
+        const texts = [book.summaryIntro || "", ...(book.storyActs || []).flatMap(a => [a.act, a.title, a.story])];
+        const r = await fetch("/api/tts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ action: "translate_fallback", targetLang: lang, texts })
+        });
+        if (r.ok) {
+          const d = await r.json();
+          const arr = d.translated || [];
+          const acts = (book.storyActs || []).map((a, i) => ({
+            act: arr[1 + i * 3] || a.act,
+            title: arr[2 + i * 3] || a.title,
+            story: arr[3 + i * 3] || a.story
+          }));
+          if (!book.summaryTranslations) book.summaryTranslations = {};
+          book.summaryTranslations[lang] = { headingTitle: book.title, summaryIntro: arr[0] || book.summaryIntro, storyActs: acts };
+          saveBookToUserShelf(book);
+          if (window.activeBook === book && activeStageTab === "summary") renderBookStorySummary();
+        }
+      } catch {}
+    } finally {
+      inFlightTranslations.delete(key);
+    }
+  })();
+
+  inFlightTranslations.set(key, task);
+  return task;
+}

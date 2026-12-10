@@ -3,6 +3,9 @@
   "functions": {
     "api/gemini.js": {
       "maxDuration": 60
+    },
+    "api/tts.js": {
+      "maxDuration": 30
     }
   }
 }

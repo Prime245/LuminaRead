@@ -8,7 +8,7 @@
   <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='16' fill='%23f59e0b'/><text x='32' y='44' font-size='34' text-anchor='middle'>📖</text></svg>" />
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600&family=Noto+Naskh+Arabic:wght@400;600;700&family=Noto+Nastaliq+Urdu:wght@400;700&family=Noto+Sans+Devanagari:wght@400;600;700&family=Playfair+Display:ital,wght@0,600;0,700;1,400&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap" rel="stylesheet">
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
@@ -30,6 +30,12 @@
     </div>
 
     <div class="nav-right">
+      <select id="langSelect" class="lang-switcher-select" aria-label="Translation language" onchange="setAppLanguage(this.value)" title="Translate lesson text &amp; voice narration">
+        <option value="en">🌐 English</option>
+        <option value="ur">🇵🇰 اردو (Urdu)</option>
+        <option value="hi">🇮🇳 हिंदी (Hindi)</option>
+        <option value="tr">🇹🇷 Türkçe (Turkish)</option>
+      </select>
       <button class="btn btn-sm" type="button" onclick="cycleFontSize()" id="fontSizeBtn" title="Adjust reading text size">Aa</button>
       <button class="btn btn-sm" type="button" onclick="toggleDiscoveryPanel()" id="toggleDiscoveryBtn" title="Show or hide search &amp; upload panel">🔎 Library</button>
       <div class="pomodoro-pill" title="25-Minute Deep Focus Timer">
@@ -472,6 +478,11 @@
       </div>
     </div>
     <div class="audio-right">
+      <select class="select-box" id="voiceEngineSelect" aria-label="Voice synthesis engine" onchange="changeVoiceEngine(this.value)" title="Choose Neural Cloud TTS or Device TTS">
+        <option value="auto">✨ Auto Neural Voice</option>
+        <option value="cloud">☁️ Cloud AI Voice (UR/HI/TR)</option>
+        <option value="device">💻 Device Voice</option>
+      </select>
       <select class="select-box" id="voiceSelect" aria-label="Narrator voice" onchange="changeNarratorVoice(this.value)"><option value="">Default Voice</option></select>
       <select class="select-box" id="bgTuneSelect" aria-label="Ambient background sound" onchange="changeAmbientTune(this.value)">
         <option value="auto">🎵 Auto Ambient (Story/Study)</option>

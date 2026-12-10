@@ -810,3 +810,104 @@ body.mode-study .callout-box {
   body { padding-bottom: 152px; }
   .toast { right: 12px; left: 12px; bottom: 146px; }
 }
+
+/* ==========================================================================
+   MULTILINGUAL & RTL TYPOGRAPHY (URDU, HINDI, TURKISH)
+   ========================================================================== */
+.lang-switcher-select {
+  background: rgba(0, 0, 0, 0.46);
+  border: 1px solid var(--accent-primary);
+  color: var(--text-primary);
+  padding: 0.36rem 0.72rem;
+  border-radius: 999px;
+  font-size: 0.79rem;
+  font-weight: 700;
+  font-family: 'Plus Jakarta Sans', 'Noto Naskh Arabic', 'Noto Sans Devanagari', sans-serif;
+  cursor: pointer;
+  outline: none;
+  box-shadow: 0 0 12px var(--accent-glow);
+  transition: all 0.2s ease;
+}
+.lang-switcher-select:hover, .lang-switcher-select:focus {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.translation-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+  font-size: 0.7rem;
+  font-weight: 700;
+  padding: 0.12rem 0.56rem;
+  border-radius: 999px;
+  background: rgba(245, 158, 11, 0.16);
+  border: 1px solid var(--accent-primary);
+  color: var(--text-primary);
+}
+body.mode-study .translation-pill {
+  background: rgba(6, 182, 212, 0.16);
+}
+
+/* URDU SCOPED RIGHT-TO-LEFT (RTL) & NASTALIQ / NASKH TYPOGRAPHY */
+body.lang-ur .narrative-box {
+  direction: rtl;
+  text-align: right;
+  font-family: 'Noto Nastaliq Urdu', 'Noto Naskh Arabic', serif;
+  line-height: 2.38;
+  font-size: calc(var(--reading-size) * 1.04);
+}
+body.lang-ur #lessonTitle,
+body.lang-ur #summaryBookTitle,
+body.lang-ur .callout-box,
+body.lang-ur .enrich-card p,
+body.lang-ur .enrich-card .bullet-list,
+body.lang-ur .def-term,
+body.lang-ur .def-body,
+body.lang-ur .def-ex,
+body.lang-ur .quiz-item,
+body.lang-ur .quiz-opt,
+body.lang-ur .summary-intro-copy,
+body.lang-ur .act-card > div:last-child,
+body.lang-ur .ai-lens-output {
+  direction: rtl;
+  text-align: right;
+  font-family: 'Noto Naskh Arabic', 'Plus Jakarta Sans', sans-serif;
+  line-height: 1.92;
+}
+body.lang-ur #lessonTitle,
+body.lang-ur #summaryBookTitle {
+  font-family: 'Noto Nastaliq Urdu', 'Noto Naskh Arabic', serif;
+  line-height: 1.75;
+}
+body.lang-ur .callout-box {
+  border-left: none;
+  border-right: 4px solid var(--accent-primary);
+  border-radius: 12px 0 0 12px;
+}
+body.lang-ur .bullet-list li {
+  padding-left: 0;
+  padding-right: 1.3rem;
+}
+body.lang-ur .bullet-list li::before {
+  left: auto;
+  right: 0;
+}
+
+/* HINDI DEVANAGARI TYPOGRAPHY */
+body.lang-hi .narrative-box,
+body.lang-hi #lessonTitle,
+body.lang-hi #summaryBookTitle,
+body.lang-hi .callout-box,
+body.lang-hi .enrich-card p,
+body.lang-hi .enrich-card .bullet-list,
+body.lang-hi .def-term,
+body.lang-hi .def-body,
+body.lang-hi .def-ex,
+body.lang-hi .quiz-item,
+body.lang-hi .quiz-opt,
+body.lang-hi .summary-intro-copy,
+body.lang-hi .act-card > div:last-child,
+body.lang-hi .ai-lens-output {
+  font-family: 'Noto Sans Devanagari', 'Plus Jakarta Sans', sans-serif;
+  line-height: 1.92;
+}

@@ -21,6 +21,10 @@ Fast, dual-mode **Story & Study Book Companion** that turns any searched or uplo
   - **IndexedDB + LocalStorage Hybrid Persistence:** Full uploaded books, chapter completions, mastered flashcards, and quiz scores persist across refreshes without hitting browser `localStorage` 5MB limits.
   - **Lazy-Loaded PDF Engine & Smart Heading Detection:** `pdf.js` loads on demand only when uploading a `.pdf` (up to 150 pages non-blocking with live progress bar and drag-and-drop support).
   - **Instant AI Chapter Lens:** 1-click *Explain Simply*, *3-Step Action Plan*, *Critical Counterpoint*, or custom Q&A for any chapter.
+- **Multilingual Text & Neural Voice Translation (English, Urdu, Hindi, Turkish):**
+  - Switch any lesson, 4-Act Book Story, flashcard deck, mastery quiz, or AI Chapter Lens answer between **English (`en`)**, **Urdu (`اردو`)**, **Hindi (`हिंदी`)**, and **Turkish (`Türkçe`)** with IndexedDB caching for **0ms** repeat toggles.
+  - Scoped **Right-to-Left (RTL)** Nastaliq/Naskh typography for Urdu and Devanagari typography for Hindi without disrupting dashboard controls.
+  - **Dual-Engine Multilingual Voice Narration (`/api/tts`):** Combines Gemini Neural TTS (`gemini-3.8-flash-lite-tts` 24kHz WAV), automatic cloud stream TTS fallback, and native device voices with next-sentence audio lookahead prefetching so Urdu, Hindi, and Turkish narration plays reliably on every browser and device.
 
 ---
 
